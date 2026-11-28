@@ -312,7 +312,6 @@
       fontStyle.textContent = css;
     }
   }
-  window.__ag_apply_user_fonts = applyUserFonts;
 
   if (!ENABLED) {
     for (const id of [
@@ -367,6 +366,19 @@
       try { window.__ag_theme_mode_observer.disconnect(); } catch (e) {}
       window.__ag_theme_mode_observer = null;
     }
+    window.__ag_theme_sync_active = false;
+    if (typeof window.__ag_restore_preset_ls_hooks === 'function') {
+      try { window.__ag_restore_preset_ls_hooks(); } catch (e) {}
+    }
+    window.__ag_restore_preset_ls_hooks = null;
+    if (window.__ag_preset_sync_timer) {
+      try { clearTimeout(window.__ag_preset_sync_timer); } catch (e) {}
+      window.__ag_preset_sync_timer = null;
+    }
+    window.__ag_sync_preset_fn = null;
+    window.__ag_set_host_theme_mode = null;
+    window.__ag_apply_user_fonts = null;
+    window.__AG_CODEX_CTX__ = null;
     window.__ag_zoom_keydown_fn = null;
     window.__ag_settings_click_fn = null;
     window.__ag_on_route_change = null;
@@ -379,6 +391,8 @@
     window.__ag_patch_version = PATCH_VERSION;
     return;
   }
+
+  window.__ag_apply_user_fonts = applyUserFonts;
 
   const headTarget = document.head || document.getElementsByTagName('head')[0] || document.documentElement;
   let style = document.getElementById('ag-codex-theme');

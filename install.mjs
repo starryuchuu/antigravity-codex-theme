@@ -19,7 +19,13 @@ import os from 'node:os';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { findRunningDaemonPids, stripUtf8Bom } from './core/shared.mjs';
-import { sha256File, buildManifest, verifyCoreIntegrity, buildDistZip } from './core/installer/manifest.mjs';
+import {
+  sha256File,
+  buildManifest,
+  verifyCoreIntegrity,
+  verifyTopLevelFileIntegrity,
+  buildDistZip
+} from './core/installer/manifest.mjs';
 import { detectEnvironment, ensureArgvRemoteDebugging, inspectLiveWindow } from './core/installer/env.mjs';
 import {
   ensureCdpLaunchers,
@@ -33,6 +39,9 @@ import {
 } from './core/installer/features.mjs';
 import {
   SERVICE_IDS,
+  isRunningInsideManagedService,
+  stopActiveSystemService,
+  stopRunningDaemonProcesses,
   registerSystemService,
   restartSystemService,
   uninstallSystemService
@@ -53,6 +62,32 @@ function getArg(flag, fallback = null) {
   return fallback;
 }
 
+export function isSamePath(
+  pathA,
+  pathB,
+  { platform = process.platform, realpathImpl = fs.realpathSync.native, statImpl = fs.statSync } = {}
+) {
+  const pathApi = platform === 'win32' ? path.win32 : path.posix;
+  const norm = (p) => {
+    const resolved = pathApi.resolve(String(p || ''));
+    try {
+      const real = realpathImpl(resolved);
+      return platform === 'win32' ? real.toLowerCase() : real;
+    } catch {
+      return platform === 'win32' ? resolved.toLowerCase() : resolved;
+    }
+  };
+  if (norm(pathA) === norm(pathB)) return true;
+  try {
+    const stA = statImpl(pathA, { bigint: true });
+    const stB = statImpl(pathB, { bigint: true });
+    if (stA && stB && stA.dev === stB.dev && stA.ino === stB.ino && stA.ino !== 0n) {
+      return true;
+    }
+  } catch {}
+  return false;
+}
+
 function resolveDefaultTargetDir() {
   const installed = path.join(os.homedir(), '.gemini', 'antigravity', SERVICE_IDS.installDirName);
   if (fs.existsSync(path.join(installed, 'core', 'daemon.mjs'))) {
@@ -66,12 +101,50 @@ function copyDirRecursive(src, dest) {
   for (const item of fs.readdirSync(src)) {
     const s = path.join(src, item);
     const d = path.join(dest, item);
-    const st = fs.statSync(s);
+    const st = fs.lstatSync(s);
+    if (st.isSymbolicLink()) continue;
     if (st.isDirectory()) {
       copyDirRecursive(s, d);
-    } else {
+    } else if (st.isFile()) {
       fs.copyFileSync(s, d);
     }
+  }
+}
+
+export function atomicReplaceDir(sourceDir, targetDir, { prepareStage = null } = {}) {
+  const parentDir = path.dirname(targetDir);
+  const baseName = path.basename(targetDir);
+  const suffix = `${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`;
+  const stageDir = path.join(parentDir, `${baseName}.next-${suffix}`);
+  const oldDir = path.join(parentDir, `${baseName}.old-${suffix}`);
+
+  fs.mkdirSync(parentDir, { recursive: true });
+  let movedTargetToOld = false;
+  try {
+    copyDirRecursive(sourceDir, stageDir);
+    if (typeof prepareStage === 'function') {
+      prepareStage(stageDir);
+    }
+    if (fs.existsSync(targetDir)) {
+      fs.renameSync(targetDir, oldDir);
+      movedTargetToOld = true;
+    }
+    fs.renameSync(stageDir, targetDir);
+  } catch (err) {
+    if (movedTargetToOld && !fs.existsSync(targetDir) && fs.existsSync(oldDir)) {
+      try {
+        fs.renameSync(oldDir, targetDir);
+      } catch {}
+    }
+    try {
+      if (fs.existsSync(stageDir)) fs.rmSync(stageDir, { recursive: true, force: true });
+    } catch {}
+    throw err;
+  }
+  if (movedTargetToOld) {
+    try {
+      fs.rmSync(oldDir, { recursive: true, force: true });
+    } catch {}
   }
 }
 
@@ -94,7 +167,7 @@ async function runDoctor() {
   const remediation = cdpMissingFlag ? `node ${JSON.stringify(path.join(targetDir, 'install.mjs'))} relaunch` : null;
   const daemonPids = findRunningDaemonPids({
     excludePids: [process.pid],
-    extraPatterns: ['theme-patch', 'antigravity-font-daemon.mjs', 'antigravity-codex-daemon.mjs']
+    extraPatterns: ['antigravity-font-daemon.mjs', 'antigravity-codex-daemon.mjs']
   });
   const duplicateDaemons = daemonPids.length > 1;
 
@@ -166,10 +239,26 @@ async function runInstall() {
   const backupsDir = path.join(targetDir, 'backups');
   const targetUser = path.join(targetDir, 'user');
 
-  const isInPlaceInstall = path.resolve(__dirname) === targetDir;
+  const isInPlaceInstall = isSamePath(__dirname, targetDir);
   const fromUpdater = hasFlag('--from-updater') || process.env.AG_FROM_DAEMON_UPDATER === '1';
-  // Never clobber a SHA-256 verified manifest.json during in-place self-updates
-  if (!isInPlaceInstall || (!fromUpdater && !fs.existsSync(path.join(srcCore, 'manifest.json')))) {
+  const fromManagedService = fromUpdater || isRunningInsideManagedService();
+  const srcManifestPath = path.join(srcCore, 'manifest.json');
+
+  // Verify source core integrity against existing manifest instead of mutating the source repo
+  let srcHasMissingSparseFiles = false;
+  if (!isInPlaceInstall && fs.existsSync(srcManifestPath)) {
+    const srcCheck = verifyCoreIntegrity(__dirname);
+    const badEntries = (srcCheck.modified || []).filter(
+      (entry) => entry.status === 'modified' || entry.status === 'unsafe_path' || entry.status === 'invalid_meta'
+    );
+    if (!srcCheck.manifest || badEntries.length > 0) {
+      console.error(
+        `[ERROR] Source core integrity verification failed: ${srcCheck.reason || JSON.stringify(badEntries)}`
+      );
+      process.exit(1);
+    }
+    srcHasMissingSparseFiles = (srcCheck.modified || []).some((entry) => entry.status === 'missing');
+  } else if (isInPlaceInstall && !fromUpdater && !fs.existsSync(srcManifestPath)) {
     buildManifest(__dirname);
   }
 
@@ -177,11 +266,12 @@ async function runInstall() {
   if (!isInPlaceInstall) {
     fs.mkdirSync(targetDir, { recursive: true });
 
-    const srcManifestPath = path.join(srcCore, 'manifest.json');
     const targetManifestPath = path.join(targetCore, 'manifest.json');
     const shouldBackup =
       fs.existsSync(targetCore) &&
-      (!fs.existsSync(targetManifestPath) || sha256File(srcManifestPath) !== sha256File(targetManifestPath));
+      (!fs.existsSync(srcManifestPath) ||
+        !fs.existsSync(targetManifestPath) ||
+        sha256File(srcManifestPath) !== sha256File(targetManifestPath));
 
     if (shouldBackup) {
       const stamp = new Date().toISOString().replace(/[:.]/g, '-');
@@ -196,22 +286,30 @@ async function runInstall() {
       backupCreated = targetPrev;
     }
 
-    fs.rmSync(targetCore, { recursive: true, force: true });
-    copyDirRecursive(srcCore, targetCore);
+    // Stop running daemon processes before swapping targetCore to prevent partial reads or file locks
+    if (!fromManagedService) {
+      stopActiveSystemService();
+      stopRunningDaemonProcesses();
+    }
 
-    if (minimalMode && featureSel.explicit) {
-      for (const rel of getExcludedCoreRelPaths(featureSel.selected)) {
-        const prunePath = path.join(targetCore, rel);
-        if (fs.existsSync(prunePath)) {
-          fs.rmSync(prunePath, { force: true });
+    const excludedRelPaths = minimalMode && featureSel.explicit ? getExcludedCoreRelPaths(featureSel.selected) : [];
+    atomicReplaceDir(srcCore, targetCore, {
+      prepareStage: (stageCoreDir) => {
+        for (const rel of excludedRelPaths) {
+          const prunePath = path.join(stageCoreDir, rel);
+          if (fs.existsSync(prunePath)) {
+            fs.rmSync(prunePath, { force: true });
+          }
         }
       }
-    }
+    });
 
     fs.mkdirSync(targetUser, { recursive: true });
     for (const item of fs.readdirSync(srcUser)) {
       const s = path.join(srcUser, item);
       const d = path.join(targetUser, item);
+      const st = fs.lstatSync(s);
+      if (!st.isFile() || st.isSymbolicLink()) continue;
       if (syncUser || !fs.existsSync(d)) {
         fs.copyFileSync(s, d);
       }
@@ -223,7 +321,7 @@ async function runInstall() {
       if (fs.existsSync(s)) fs.copyFileSync(s, d);
     }
 
-    if (minimalMode && featureSel.explicit) {
+    if ((minimalMode && featureSel.explicit) || !fs.existsSync(srcManifestPath) || srcHasMissingSparseFiles) {
       buildManifest(targetDir);
     }
   }
@@ -453,15 +551,18 @@ async function runRollback() {
     process.exit(1);
   }
 
-  fs.rmSync(targetCore, { recursive: true, force: true });
-  copyDirRecursive(restoreSource, targetCore);
+  // Stop active daemon processes before atomically replacing targetCore
+  stopActiveSystemService();
+  stopRunningDaemonProcesses();
+  atomicReplaceDir(restoreSource, targetCore);
 
   const realDaemon = path.join(targetCore, 'daemon.mjs');
   const wrapperDaemon = path.join(os.homedir(), '.gemini', 'antigravity', 'scripts', SERVICE_IDS.wrapperFileName);
   restartSystemService(targetDir, realDaemon, wrapperDaemon);
 
   spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', realDaemon, '--once'], {
-    stdio: 'inherit'
+    stdio: 'inherit',
+    timeout: 15000
   });
 
   const env = await detectEnvironment('auto');
@@ -480,26 +581,65 @@ async function runRollback() {
   );
 }
 
-async function runUninstall() {
-  const targetDir = path.resolve(getArg('--target-dir', resolveDefaultTargetDir()));
+export async function runUninstall({
+  targetDir = path.resolve(getArg('--target-dir', resolveDefaultTargetDir())),
+  scriptsDir = path.join(os.homedir(), '.gemini', 'antigravity', 'scripts'),
+  uninstallSystemServiceImpl = uninstallSystemService,
+  removeCdpLaunchersImpl = removeCdpLaunchers,
+  spawnSyncImpl = spawnSync,
+  daemonTimeoutMs = 10000
+} = {}) {
   const userConfigPath = path.join(targetDir, 'user', 'config.json');
   const realDaemon = path.join(targetDir, 'core', 'daemon.mjs');
+  const wrapperDaemon = path.join(scriptsDir, SERVICE_IDS.wrapperFileName);
 
-  uninstallSystemService(targetDir);
-  removeCdpLaunchers();
+  uninstallSystemServiceImpl(targetDir);
+  removeCdpLaunchersImpl();
 
-  if (fs.existsSync(userConfigPath) && fs.existsSync(realDaemon)) {
+  try {
+    const wrapperSt = fs.lstatSync(wrapperDaemon, { throwIfNoEntry: false });
+    if (wrapperSt && (wrapperSt.isFile() || wrapperSt.isSymbolicLink())) {
+      fs.unlinkSync(wrapperDaemon);
+    }
+  } catch {}
+
+  if (fs.existsSync(realDaemon)) {
+    const hadConfig = fs.existsSync(userConfigPath);
+    let origRaw = null;
+    let wroteTempDisabled = false;
     try {
-      const origRaw = fs.readFileSync(userConfigPath, 'utf8');
-      const cfg = JSON.parse(stripUtf8Bom(origRaw));
+      let cfg = {};
+      if (hadConfig) {
+        origRaw = fs.readFileSync(userConfigPath, 'utf8');
+        try {
+          const parsed = JSON.parse(stripUtf8Bom(origRaw));
+          if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+            cfg = parsed;
+          }
+        } catch {
+          cfg = {};
+        }
+      }
+      fs.mkdirSync(path.dirname(userConfigPath), { recursive: true });
       cfg.enabled = false;
       fs.writeFileSync(userConfigPath, JSON.stringify(cfg, null, 2) + '\n', 'utf8');
-      spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', realDaemon, '--once'], {
+      wroteTempDisabled = true;
+      spawnSyncImpl(process.execPath, ['--disable-warning=ExperimentalWarning', realDaemon, '--once'], {
         stdio: 'ignore',
-        windowsHide: true
+        windowsHide: true,
+        timeout: daemonTimeoutMs
       });
-      fs.writeFileSync(userConfigPath, origRaw, 'utf8');
-    } catch {}
+    } catch {} finally {
+      if (wroteTempDisabled) {
+        try {
+          if (hadConfig && origRaw !== null) {
+            fs.writeFileSync(userConfigPath, origRaw, 'utf8');
+          } else if (!hadConfig && fs.existsSync(userConfigPath)) {
+            fs.unlinkSync(userConfigPath);
+          }
+        } catch {}
+      }
+    }
   }
   console.log(
     `[Uninstall] Stopped daemon, removed autostart services & CDP launchers, and restored original English UI. User config in ${path.join(targetDir, 'user')} is preserved.`
@@ -521,66 +661,104 @@ async function runUpdate() {
     console.log(JSON.stringify({ ...checkRes, applied: false, message: 'Already up to date' }, null, 2));
     return;
   }
-  const applyRes = await applyPluginUpdate({ targetDir, ref, scheduleRestart: false });
+  const applyRes = await applyPluginUpdate({
+    targetDir,
+    ref,
+    scheduleRestart: false,
+    requireVerifiedInstaller: true
+  });
   if (!applyRes.ok) {
     console.error(JSON.stringify(applyRes, null, 2));
     process.exit(1);
   }
   const installScript = path.join(targetDir, 'install.mjs');
   if (fs.existsSync(installScript)) {
-    spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', installScript, 'install', '--target-dir', targetDir], {
-      stdio: 'inherit'
-    });
+    const topCheck = verifyTopLevelFileIntegrity(targetDir, 'install.mjs');
+    if (!topCheck.ok) {
+      console.error(
+        JSON.stringify(
+          {
+            ...applyRes,
+            ok: false,
+            error: `Refusing to execute unverified install.mjs (${topCheck.reason})`
+          },
+          null,
+          2
+        )
+      );
+      process.exit(1);
+    }
+    const installRes = spawnSync(
+      process.execPath,
+      ['--disable-warning=ExperimentalWarning', installScript, 'install', '--target-dir', targetDir],
+      { stdio: 'inherit' }
+    );
+    if (installRes.error || installRes.status !== 0) {
+      console.error(
+        JSON.stringify(
+          {
+            ...applyRes,
+            ok: false,
+            installExitCode: installRes.status ?? 1,
+            error: installRes.error?.message || `Post-update install exited with code ${installRes.status}`
+          },
+          null,
+          2
+        )
+      );
+      process.exit(installRes.status || 1);
+    }
   }
   console.log(JSON.stringify(applyRes, null, 2));
 }
 
-switch (subcommand) {
-  case 'build-manifest': {
-    const m = buildManifest(__dirname);
-    console.log('Built core/manifest.json:', m.version, 'files:', Object.keys(m.files).length);
-    break;
-  }
-  case 'pack': {
-    const packed = buildDistZip(__dirname);
-    console.log('Packed & verified dist archive:', packed.zipPath, `(verified ${packed.filesVerified} core files)`);
-    break;
-  }
-  case 'doctor':
-    await runDoctor();
-    break;
-  case 'install':
-    await runInstall();
-    break;
-  case 'update':
-    await runUpdate();
-    break;
-  case 'relaunch':
-    await runRelaunch();
-    break;
-  case 'verify':
-    await runVerify();
-    break;
-  case 'rollback':
-    await runRollback();
-    break;
-  case 'uninstall':
-    await runUninstall();
-    break;
-  case 'sparse-paths': {
-    const onlyArg = getArg('--only', getArg('--features', null));
-    const withoutArg = getArg('--without', getArg('--skip', null));
-    const sel = parseFeatureSelection({ onlyArg, withoutArg });
-    const paths = getSparseCheckoutPaths(sel.selected);
-    if (hasFlag('--json')) {
-      console.log(JSON.stringify({ selected: sel.selected, paths }, null, 2));
-    } else {
-      console.log(paths.join(' '));
+async function main() {
+  switch (subcommand) {
+    case 'build-manifest': {
+      const m = buildManifest(__dirname);
+      console.log('Built core/manifest.json:', m.version, 'files:', Object.keys(m.files).length);
+      break;
     }
-    break;
-  }
-  default:
-    console.log(`antigravity-codex-theme CLI Usage:
+    case 'pack': {
+      const packed = buildDistZip(__dirname);
+      console.log('Packed & verified dist archive:', packed.zipPath, `(verified ${packed.filesVerified} core files)`);
+      break;
+    }
+    case 'doctor':
+      await runDoctor();
+      break;
+    case 'install':
+      await runInstall();
+      break;
+    case 'update':
+      await runUpdate();
+      break;
+    case 'relaunch':
+      await runRelaunch();
+      break;
+    case 'verify':
+      await runVerify();
+      break;
+    case 'rollback':
+      await runRollback();
+      break;
+    case 'uninstall':
+      await runUninstall();
+      break;
+    case 'sparse-paths': {
+      const onlyArg = getArg('--only', getArg('--features', null));
+      const withoutArg = getArg('--without', getArg('--skip', null));
+      const sel = parseFeatureSelection({ onlyArg, withoutArg });
+      const paths = getSparseCheckoutPaths(sel.selected);
+      if (hasFlag('--json')) {
+        console.log(JSON.stringify({ selected: sel.selected, paths }, null, 2));
+      } else {
+        console.log(paths.join(' '));
+      }
+      break;
+    }
+    default:
+      console.log(`antigravity-codex-theme CLI Usage:
   node install.mjs install        [--channel auto|stable|insiders] [--preset codex-pure-white|codex-dark] [--only theme,i18n,metrics,fixes,suggest] [--without <list>] [--minimal] [--with-launcher] [--sync-user]
   node install.mjs update         [--check] [--ref <branch|tag>]
   node install.mjs relaunch       [--channel auto|stable|insiders] [--force]
@@ -591,5 +769,12 @@ switch (subcommand) {
   node install.mjs sparse-paths   [--only theme,i18n,metrics,fixes,suggest] [--without <list>] [--json]
   node install.mjs build-manifest
   node install.mjs pack`);
-    break;
+      break;
+  }
+}
+
+const isCliEntrypoint =
+  Boolean(process.argv[1]) && isSamePath(path.resolve(process.argv[1]), path.resolve(__filename));
+if (isCliEntrypoint) {
+  await main();
 }

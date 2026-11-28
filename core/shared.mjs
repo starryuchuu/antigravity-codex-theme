@@ -16,6 +16,70 @@ export const DEFAULT_ALLOWED_ORIGINS = [
   'plugin://swarm--'
 ];
 
+const ALLOWED_CHANNEL_KEYS = new Set(['stable', 'insiders', 'default']);
+
+export function sanitizeChannelKey(channel) {
+  const raw = typeof channel === 'string' ? channel.trim().toLowerCase() : '';
+  if (!raw || raw.includes('/') || raw.includes('\\') || raw.includes('..')) {
+    return 'default';
+  }
+  return ALLOWED_CHANNEL_KEYS.has(raw) ? raw : 'default';
+}
+
+function ensurePrivateDir(baseHome, relSegments) {
+  const root = path.resolve(String(baseHome || os.homedir()));
+  if (!fs.existsSync(root)) {
+    fs.mkdirSync(root, { recursive: true });
+  }
+  let cur = root;
+  for (let i = 0; i < relSegments.length; i += 1) {
+    cur = path.join(cur, relSegments[i]);
+    const isLeaf = i === relSegments.length - 1;
+    const st = fs.lstatSync(cur, { throwIfNoEntry: false });
+    if (st) {
+      if (st.isSymbolicLink()) {
+        throw new Error(`Refusing symlink in private runtime path: ${cur}`);
+      }
+      if (!st.isDirectory()) {
+        throw new Error(`Expected directory in private runtime path: ${cur}`);
+      }
+    } else {
+      fs.mkdirSync(cur, { mode: isLeaf ? 0o700 : 0o755 });
+    }
+    if (isLeaf && process.platform !== 'win32') {
+      const after = fs.lstatSync(cur);
+      if (after.isSymbolicLink() || !after.isDirectory()) {
+        throw new Error(`Refusing unsafe private runtime directory: ${cur}`);
+      }
+      if (typeof process.getuid === 'function' && after.uid !== process.getuid()) {
+        throw new Error(`Private runtime directory owned by unexpected uid: ${cur}`);
+      }
+      if ((after.mode & 0o777) !== 0o700) {
+        fs.chmodSync(cur, 0o700);
+      }
+    }
+  }
+  return cur;
+}
+
+export function getPrivateRuntimeDir(customHome) {
+  return ensurePrivateDir(customHome, ['.gemini', 'antigravity', 'codex-theme', 'run']);
+}
+
+export function getCdpRelaunchGuardPath(customHome) {
+  return path.join(getPrivateRuntimeDir(customHome), 'cdp-relaunch-guard.json');
+}
+
+export function getDaemonLogPaths(customHome, { platform = process.platform } = {}) {
+  if (platform !== 'darwin') return null;
+  const dir = ensurePrivateDir(customHome, ['Library', 'Logs', 'antigravity-codex-theme']);
+  return {
+    dir,
+    out: path.join(dir, 'daemon.log'),
+    err: path.join(dir, 'daemon.err')
+  };
+}
+
 export const NON_HOST_CMD_RE =
   /--type=|--crashpad|--utility-sub-type=|--import=|sidecar_sdk|--ms-enable-electron-run-as-node/i;
 
@@ -62,8 +126,55 @@ export function parsePosixEtimeSeconds(raw) {
 
 export function isAllowedOrigin(urlStr, allowedOrigins = DEFAULT_ALLOWED_ORIGINS) {
   if (!urlStr || typeof urlStr !== 'string') return false;
+  let parsed;
+  try {
+    parsed = new URL(urlStr);
+  } catch {
+    return false;
+  }
+  if (parsed.username || parsed.password) return false;
+
   const origins = Array.isArray(allowedOrigins) ? allowedOrigins : DEFAULT_ALLOWED_ORIGINS;
-  return origins.some((prefix) => urlStr.startsWith(prefix));
+  for (const rawEntry of origins) {
+    if (typeof rawEntry !== 'string') continue;
+    const entry = rawEntry.trim();
+    if (!entry) continue;
+
+    if (/^[a-z][a-z0-9+.-]*:\/\/$/i.test(entry)) {
+      const expectedProto = entry.slice(0, -2).toLowerCase();
+      if (parsed.protocol === expectedProto) return true;
+      continue;
+    }
+
+    if (entry.toLowerCase().startsWith('plugin://')) {
+      const expectedHostPrefix = entry.slice('plugin://'.length).toLowerCase();
+      if (
+        parsed.protocol === 'plugin:' &&
+        expectedHostPrefix &&
+        parsed.hostname.toLowerCase().startsWith(expectedHostPrefix)
+      ) {
+        return true;
+      }
+      continue;
+    }
+
+    let allowed;
+    try {
+      allowed = new URL(entry);
+    } catch {
+      continue;
+    }
+    if (allowed.username || allowed.password) continue;
+    if (parsed.protocol !== allowed.protocol) continue;
+    if (parsed.hostname.toLowerCase() !== allowed.hostname.toLowerCase()) continue;
+    if (allowed.port && parsed.port !== allowed.port) continue;
+    if (allowed.pathname && allowed.pathname !== '/') {
+      const basePath = allowed.pathname.endsWith('/') ? allowed.pathname : `${allowed.pathname}/`;
+      if (parsed.pathname !== allowed.pathname && !parsed.pathname.startsWith(basePath)) continue;
+    }
+    return true;
+  }
+  return false;
 }
 
 export function readPortFromFile(portFile) {

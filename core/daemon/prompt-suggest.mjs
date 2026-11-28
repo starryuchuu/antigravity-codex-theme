@@ -689,6 +689,19 @@ export function createPromptSuggestionEngine({
     proc = child;
     starting = false;
     let childBuf = '';
+    if (typeof child.stdin?.on === 'function') {
+      child.stdin.on('error', () => {
+        if (proc === child) restart();
+      });
+    }
+    if (typeof child.stdout?.on === 'function') {
+      child.stdout.on('error', () => {
+        if (proc === child) restart();
+      });
+    }
+    if (typeof child.stderr?.on === 'function') {
+      child.stderr.on('error', () => {});
+    }
     if (child.stderr && typeof child.stderr.resume === 'function') {
       child.stderr.resume();
     }

@@ -11,10 +11,15 @@ import {
   readPortFromFile,
   fetchTargetsFromPort,
   isConfirmedDaemonPid,
+  inspectDaemonPidStatus,
   isPidAlive,
   findRunningDaemonPids,
   getDaemonPidCandidateDirs,
-  terminateDaemonPids
+  terminateDaemonPids,
+  sanitizeChannelKey,
+  getPrivateRuntimeDir,
+  getDaemonLogPaths,
+  sleepSync
 } from '../shared.mjs';
 import { ROOT_DIR, scanUserInstalledFonts } from './paths.mjs';
 import { createCdpRelaunchController } from './cdp-relaunch.mjs';
@@ -53,6 +58,11 @@ let createSshRemoteController = () => ({
 });
 let checkForUpdates = async () => ({ ok: false, status: 'error', error: 'updater unavailable' });
 let applyPluginUpdate = async () => ({ ok: false, applied: false, error: 'updater unavailable' });
+let isValidUpdateRef = (ref) => {
+  if (typeof ref !== 'string') return false;
+  const s = ref.trim();
+  return s === 'main' || /^v?\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(s);
+};
 let updateApplyInFlight = false;
 if (fs.existsSync(path.join(__bridgeDir, 'ls-log.mjs'))) {
   try {
@@ -79,6 +89,7 @@ if (fs.existsSync(path.join(__bridgeDir, 'updater.mjs'))) {
     const updMod = await import('./updater.mjs');
     if (typeof updMod.checkForUpdates === 'function') checkForUpdates = updMod.checkForUpdates;
     if (typeof updMod.applyPluginUpdate === 'function') applyPluginUpdate = updMod.applyPluginUpdate;
+    if (typeof updMod.isValidUpdateRef === 'function') isValidUpdateRef = updMod.isValidUpdateRef;
   } catch {}
 }
 
@@ -184,20 +195,110 @@ export function shouldTriggerImmediateTargetDiscovery(msg, attachedTargetIds = n
   return false;
 }
 
-const DAEMON_EXTRA_PATTERNS = ['theme-patch', 'antigravity-font-daemon.mjs', 'antigravity-codex-daemon.mjs'];
+const DAEMON_EXTRA_PATTERNS = ['antigravity-font-daemon.mjs', 'antigravity-codex-daemon.mjs'];
 const DAEMON_PID_PREFIXES = ['ag-theme-daemon-', 'ag-codex-daemon-'];
+
+function writeFileAtomicNonSymlink(filePath, content) {
+  const existing = fs.lstatSync(filePath, { throwIfNoEntry: false });
+  if (existing && (existing.isSymbolicLink() || !existing.isFile())) {
+    throw new Error(`Refusing to overwrite non-regular file: ${filePath}`);
+  }
+  const tmpPath = `${filePath}.tmp.${process.pid}.${Date.now()}`;
+  fs.writeFileSync(tmpPath, content, { encoding: 'utf8', mode: 0o600, flag: 'wx' });
+  try {
+    const check = fs.lstatSync(filePath, { throwIfNoEntry: false });
+    if (check && (check.isSymbolicLink() || !check.isFile())) {
+      throw new Error(`Refusing to replace symlink: ${filePath}`);
+    }
+    fs.renameSync(tmpPath, filePath);
+  } catch (err) {
+    try {
+      fs.unlinkSync(tmpPath);
+    } catch {}
+    throw err;
+  }
+}
+
+function acquireStartupMutex(lockFile, { selfPid, isPidAliveImpl, sleepImpl = sleepSync }) {
+  const MAX_WAIT_MS = 3000;
+  const STALE_LOCK_MS = 15000;
+  const start = Date.now();
+
+  while (true) {
+    try {
+      const existing = fs.lstatSync(lockFile, { throwIfNoEntry: false });
+      if (existing && existing.isSymbolicLink()) {
+        return { acquired: false, release: () => {} };
+      }
+      fs.writeFileSync(lockFile, JSON.stringify({ pid: selfPid, at: Date.now() }), {
+        encoding: 'utf8',
+        mode: 0o600,
+        flag: 'wx'
+      });
+      return {
+        acquired: true,
+        release: () => {
+          try {
+            const st = fs.lstatSync(lockFile, { throwIfNoEntry: false });
+            if (st && !st.isSymbolicLink() && st.isFile()) {
+              const raw = JSON.parse(fs.readFileSync(lockFile, 'utf8'));
+              if (raw?.pid === selfPid) fs.unlinkSync(lockFile);
+            }
+          } catch {}
+        }
+      };
+    } catch (err) {
+      if (err?.code !== 'EEXIST') {
+        return { acquired: false, release: () => {} };
+      }
+      let stale = false;
+      try {
+        const st = fs.lstatSync(lockFile, { throwIfNoEntry: false });
+        if (!st) continue;
+        if (st.isSymbolicLink() || !st.isFile()) {
+          return { acquired: false, release: () => {} };
+        }
+        let holderPid = 0;
+        let lockAt = st.mtimeMs || 0;
+        try {
+          const parsed = JSON.parse(fs.readFileSync(lockFile, 'utf8'));
+          holderPid = Number(parsed?.pid) || 0;
+          if (Number.isFinite(Number(parsed?.at))) lockAt = Number(parsed.at);
+        } catch {}
+        const ageMs = Date.now() - lockAt;
+        if (ageMs > STALE_LOCK_MS || (holderPid > 0 && holderPid !== selfPid && !isPidAliveImpl(holderPid))) {
+          stale = true;
+        }
+      } catch {
+        stale = true;
+      }
+      if (stale) {
+        try {
+          fs.unlinkSync(lockFile);
+        } catch {}
+        continue;
+      }
+      if (Date.now() - start >= MAX_WAIT_MS) {
+        return { acquired: false, release: () => {} };
+      }
+      sleepImpl(50);
+    }
+  }
+}
 
 export function acquireDaemonPidLock(cliChannel = null, runOnce = false, onShutdown = null, options = {}) {
   const {
     platform = process.platform,
-    pidDir = os.tmpdir(),
+    pidDir = null,
     pidDirs = null,
     selfPid = process.pid,
     registerSignals = true,
     findRunningDaemonPidsImpl = findRunningDaemonPids,
     isConfirmedDaemonPidImpl = isConfirmedDaemonPid,
+    inspectDaemonPidStatusImpl = null,
     terminateDaemonPidsImpl = terminateDaemonPids,
-    isPidAliveImpl = isPidAlive
+    isPidAliveImpl = isPidAlive,
+    sleepImpl = sleepSync
   } = options || {};
 
   if (runOnce) {
@@ -210,26 +311,51 @@ export function acquireDaemonPidLock(cliChannel = null, runOnce = false, onShutd
     };
   }
 
-  const pidKey = cliChannel || 'default';
-  const pidFile = path.join(pidDir, `ag-codex-daemon-${pidKey}.pid`);
+  const effectivePidDir =
+    pidDir ||
+    (() => {
+      try {
+        return getPrivateRuntimeDir();
+      } catch {
+        return os.tmpdir();
+      }
+    })();
+
+  const normalizedChannel = cliChannel ? sanitizeChannelKey(cliChannel) : null;
+  const pidKey = sanitizeChannelKey(cliChannel);
+  const pidFile = path.join(effectivePidDir, `ag-codex-daemon-${pidKey}.pid`);
+  const startupLockFile = path.join(effectivePidDir, `ag-codex-daemon-${pidKey}.lock`);
+
   const scanDirs = Array.isArray(pidDirs)
     ? pidDirs
-    : getDaemonPidCandidateDirs({ platform, tmpDir: pidDir });
+    : Array.from(new Set([effectivePidDir, ...getDaemonPidCandidateDirs({ platform, tmpDir: os.tmpdir() })]));
 
+  const useStatusInspectorInIsOwner = Boolean(
+    inspectDaemonPidStatusImpl ||
+      (!options?.isPidAliveImpl && !options?.isConfirmedDaemonPidImpl)
+  );
+  const effectiveInspectStatus = inspectDaemonPidStatusImpl || inspectDaemonPidStatus;
+
+  let startupMutex = { acquired: false, release: () => {} };
   try {
+    fs.mkdirSync(path.dirname(pidFile), { recursive: true, mode: 0o700 });
+    startupMutex = acquireStartupMutex(startupLockFile, { selfPid, isPidAliveImpl, sleepImpl });
+
     const oldPids = new Set();
 
-    // 1. Collect confirmed daemon PIDs from existing .pid files across candidate temp dirs
+    // 1. Collect confirmed daemon PIDs from existing .pid files across runtime + legacy temp dirs
     for (const dir of scanDirs) {
       try {
         if (!dir || !fs.existsSync(dir)) continue;
         for (const f of fs.readdirSync(dir)) {
           if (!f.endsWith('.pid')) continue;
-          const matchesTargetFile = cliChannel
+          const matchesTargetFile = normalizedChannel
             ? f === `ag-codex-daemon-${pidKey}.pid` || f.startsWith('ag-theme-daemon-')
             : DAEMON_PID_PREFIXES.some((prefix) => f.startsWith(prefix));
           if (!matchesTargetFile) continue;
           const candidatePath = path.join(dir, f);
+          const candidateStat = fs.lstatSync(candidatePath, { throwIfNoEntry: false });
+          if (!candidateStat || candidateStat.isSymbolicLink() || !candidateStat.isFile()) continue;
           const oldPid = parseInt(fs.readFileSync(candidatePath, 'utf8').trim(), 10);
           if (
             Number.isInteger(oldPid) &&
@@ -238,7 +364,8 @@ export function acquireDaemonPidLock(cliChannel = null, runOnce = false, onShutd
             isConfirmedDaemonPidImpl(oldPid, DAEMON_EXTRA_PATTERNS, {
               platform,
               excludePids: [selfPid],
-              isAliveImpl: isPidAliveImpl
+              isAliveImpl: isPidAliveImpl,
+              requireCommandLineMatch: true
             })
           ) {
             oldPids.add(oldPid);
@@ -249,7 +376,7 @@ export function acquireDaemonPidLock(cliChannel = null, runOnce = false, onShutd
 
     // 2. In default singleton mode, also sweep the real OS process table to catch orphaned daemons
     //    whose .pid files were missing, overwritten, or written to a different TEMP directory.
-    if (!cliChannel) {
+    if (!normalizedChannel) {
       try {
         for (const pid of findRunningDaemonPidsImpl({
           platform,
@@ -277,9 +404,10 @@ export function acquireDaemonPidLock(cliChannel = null, runOnce = false, onShutd
       }
     }
 
-    fs.mkdirSync(path.dirname(pidFile), { recursive: true });
-    fs.writeFileSync(pidFile, String(selfPid), 'utf8');
-  } catch {}
+    writeFileAtomicNonSymlink(pidFile, String(selfPid));
+  } catch {} finally {
+    startupMutex.release();
+  }
 
   let shutdownRan = false;
   const runShutdown = () => {
@@ -292,7 +420,8 @@ export function acquireDaemonPidLock(cliChannel = null, runOnce = false, onShutd
       }
     }
     try {
-      if (fs.existsSync(pidFile) && fs.readFileSync(pidFile, 'utf8').trim() === String(selfPid)) {
+      const st = fs.lstatSync(pidFile, { throwIfNoEntry: false });
+      if (st && !st.isSymbolicLink() && st.isFile() && fs.readFileSync(pidFile, 'utf8').trim() === String(selfPid)) {
         fs.unlinkSync(pidFile);
       }
     } catch {}
@@ -312,7 +441,8 @@ export function acquireDaemonPidLock(cliChannel = null, runOnce = false, onShutd
 
   const getOwnerPid = () => {
     try {
-      if (!fs.existsSync(pidFile)) return selfPid;
+      const st = fs.lstatSync(pidFile, { throwIfNoEntry: false });
+      if (!st || st.isSymbolicLink() || !st.isFile()) return selfPid;
       const parsed = parseInt(fs.readFileSync(pidFile, 'utf8').trim(), 10);
       return Number.isInteger(parsed) && parsed > 0 ? parsed : selfPid;
     } catch {
@@ -323,30 +453,47 @@ export function acquireDaemonPidLock(cliChannel = null, runOnce = false, onShutd
   const isOwner = () => {
     const holderPid = getOwnerPid();
     if (holderPid === selfPid) return true;
-    if (isPidAliveImpl(holderPid)) return false;
+    if (useStatusInspectorInIsOwner) {
+      const status = effectiveInspectStatus(holderPid, DAEMON_EXTRA_PATTERNS, {
+        platform,
+        excludePids: [selfPid],
+        isAliveImpl: isPidAliveImpl,
+        requireCommandLineMatch: true
+      });
+      if (status === 'daemon' || status === 'unknown') return false;
+    } else if (isPidAliveImpl(holderPid)) {
+      return false;
+    }
     try {
-      fs.writeFileSync(pidFile, String(selfPid), 'utf8');
+      writeFileAtomicNonSymlink(pidFile, String(selfPid));
     } catch {}
     return true;
   };
 
-  return { pidFile, ownerPid: selfPid, isOwner, getOwnerPid, release: runShutdown };
+  return { pidFile, lockFile: startupLockFile, ownerPid: selfPid, isOwner, getOwnerPid, release: runShutdown };
 }
 
 export function trimLogFileIfOversized(filePath, maxBytes = 256 * 1024, keepBytes = 64 * 1024) {
   try {
-    const st = fs.statSync(filePath, { throwIfNoEntry: false });
-    if (!st || !st.isFile() || st.size <= maxBytes) return false;
+    const st = fs.lstatSync(filePath, { throwIfNoEntry: false });
+    if (!st || st.isSymbolicLink() || !st.isFile() || st.size <= maxBytes) return false;
     const readLen = Math.min(keepBytes, st.size);
+    if (readLen <= 0) return false;
     const fd = fs.openSync(filePath, 'r');
     let tail;
     try {
-      const buf = Buffer.allocUnsafe(readLen);
-      fs.readSync(fd, buf, 0, readLen, st.size - readLen);
-      const nlIdx = buf.indexOf(0x0a);
-      tail = nlIdx !== -1 && nlIdx + 1 < buf.length ? buf.subarray(nlIdx + 1) : buf;
+      const buf = Buffer.alloc(readLen);
+      const bytesRead = fs.readSync(fd, buf, 0, readLen, st.size - readLen);
+      if (!Number.isInteger(bytesRead) || bytesRead <= 0) return false;
+      const validBuf = buf.subarray(0, bytesRead);
+      const nlIdx = validBuf.indexOf(0x0a);
+      tail = nlIdx !== -1 && nlIdx + 1 < validBuf.length ? validBuf.subarray(nlIdx + 1) : validBuf;
     } finally {
       fs.closeSync(fd);
+    }
+    const checkBeforeWrite = fs.lstatSync(filePath, { throwIfNoEntry: false });
+    if (!checkBeforeWrite || checkBeforeWrite.isSymbolicLink() || !checkBeforeWrite.isFile()) {
+      return false;
     }
     const header = Buffer.from(`[Daemon] Log trimmed at ${new Date().toISOString()} (kept ${tail.length}B)\n`, 'utf8');
     fs.writeFileSync(filePath, Buffer.concat([header, tail]));
@@ -356,11 +503,34 @@ export function trimLogFileIfOversized(filePath, maxBytes = 256 * 1024, keepByte
   }
 }
 
-export function trimDaemonLogsIfNeeded(runOnce = false) {
+export function trimDaemonLogsIfNeeded(runOnce = false, customHome = null) {
   if (runOnce || process.platform !== 'darwin') return;
-  trimLogFileIfOversized('/tmp/antigravity-codex-daemon.log');
-  trimLogFileIfOversized('/tmp/antigravity-codex-daemon.err');
+  try {
+    const logPaths = getDaemonLogPaths(customHome);
+    if (!logPaths) return;
+    trimLogFileIfOversized(logPaths.out);
+    trimLogFileIfOversized(logPaths.err);
+  } catch {}
 }
+
+export const HOST_TARGET_PROBE_EXPRESSION = `(() => {
+  const loc = window.location;
+  const isVscodeHost = Boolean(loc && loc.protocol === 'vscode-file:');
+  const hasNativeBridge = Boolean(
+    window.top === window &&
+    window.electronNative &&
+    typeof window.electronNative === 'object' &&
+    (typeof window.electronNative.setTitleBarOverlay === 'function' ||
+      typeof window.electronNative.getZoomLevel === 'function')
+  );
+  const hasAppMarker = Boolean(
+    (window.__APP_CONFIG__ && window.__APP_CONFIG__.productName === 'antigravity') ||
+    (typeof document !== 'undefined' && document.querySelector &&
+      document.querySelector('link[href*="/jetbox.css"], [id="antigravity.agentSidePanelInputBox"]'))
+  );
+  const isHost = Boolean(isVscodeHost || (hasNativeBridge && hasAppMarker));
+  return isHost;
+})()`;
 
 export function createCdpManager({
   bundleCtrl,
@@ -505,17 +675,29 @@ export function createCdpManager({
           resolveAttach(ok);
         }
       };
-      const attachTimeout = setTimeout(() => finishAttach(false), 3000);
+      let ws = null;
+      let pendingCallbacks = new Map();
+      const attachTimeout = setTimeout(() => {
+        if (ws) {
+          try {
+            ws.close();
+          } catch {}
+        }
+        for (const [, cb] of pendingCallbacks) cb(null);
+        pendingCallbacks.clear();
+        attachedTargets.delete(target.id);
+        targetThemeModes.delete(target.id);
+        finishAttach(false);
+      }, 3000);
 
       try {
-        const ws = new WebSocket(wsUrl);
+        ws = new WebSocket(wsUrl);
         let msgId = 1;
         let activeCascadeIds = [];
         const pushedSessions = new Map();
         let evalScriptId = null;
         let hostConfirmed = isSwarmIframe;
         let currentTargetUrl = target.url || '';
-        const pendingCallbacks = new Map();
 
         const parseCascadeIdList = (raw) => {
           const out = [];
@@ -544,7 +726,7 @@ export function createCdpManager({
 
         const send = (method, params = {}) =>
           new Promise((resolve) => {
-            if (ws.readyState !== WebSocket.OPEN) return resolve(null);
+            if (!ws || ws.readyState !== WebSocket.OPEN) return resolve(null);
             const id = msgId++;
             const timer = setTimeout(() => {
               pendingCallbacks.delete(id);
@@ -554,7 +736,13 @@ export function createCdpManager({
               clearTimeout(timer);
               resolve(msg);
             });
-            ws.send(JSON.stringify({ id, method, params }));
+            try {
+              ws.send(JSON.stringify({ id, method, params }));
+            } catch {
+              clearTimeout(timer);
+              pendingCallbacks.delete(id);
+              resolve(null);
+            }
           });
 
         const buildEffectiveScript = () => {
@@ -565,23 +753,20 @@ export function createCdpManager({
           return `${preamble}${cachedInjectScript}`;
         };
 
+        const canUsePrivilegedBindings = () => {
+          if (isSwarmIframe || !hostConfirmed || target.type !== 'page') return false;
+          const { activeConfig } = bundleCtrl.getState();
+          return sharedIsAllowedOrigin(currentTargetUrl, activeConfig.allowedOrigins);
+        };
+
         const verifyHostTarget = async () => {
           if (isSwarmIframe) return { isHost: true, timedOut: false };
+          const { activeConfig } = bundleCtrl.getState();
+          if (!sharedIsAllowedOrigin(currentTargetUrl, activeConfig.allowedOrigins)) {
+            return { isHost: false, timedOut: false };
+          }
           const probe = await send('Runtime.evaluate', {
-            expression: `(() => {
-              const loc = window.location;
-              const isHost = Boolean(
-                (loc && loc.protocol === 'vscode-file:') ||
-                (window.__APP_CONFIG__ && window.__APP_CONFIG__.productName === 'antigravity') ||
-                (window.electronNative && (
-                  typeof window.electronNative.setTitleBarOverlay === 'function' ||
-                  typeof window.electronNative.getZoomLevel === 'function'
-                )) ||
-                (typeof document !== 'undefined' && document.querySelector &&
-                  document.querySelector('link[href*="/jetbox.css"], body[data-agy-theme], body[data-newux-theme], [id="antigravity.agentSidePanelInputBox"]'))
-              );
-              return isHost;
-            })()`,
+            expression: HOST_TARGET_PROBE_EXPRESSION,
             returnByValue: true
           });
           if (!probe) return { isHost: false, timedOut: true };
@@ -755,67 +940,75 @@ export function createCdpManager({
         let navDebounceTimer = null;
 
         ws.addEventListener('open', async () => {
-          await send('Page.enable');
-          await send('Runtime.enable');
+          try {
+            await send('Page.enable');
+            await send('Runtime.enable');
 
-          const { isHost, timedOut } = await verifyHostTarget();
-          if (!isHost) {
-            const origin = getTargetOriginKey(currentTargetUrl);
-            skippedNonHostTargets.set(
-              target.id,
-              getNextSkippedTargetEntry(skippedNonHostTargets.get(target.id), {
-                origin,
-                nowMs: Date.now(),
-                timedOut
-              })
+            const { isHost, timedOut } = await verifyHostTarget();
+            if (!isHost) {
+              const origin = getTargetOriginKey(currentTargetUrl);
+              skippedNonHostTargets.set(
+                target.id,
+                getNextSkippedTargetEntry(skippedNonHostTargets.get(target.id), {
+                  origin,
+                  nowMs: Date.now(),
+                  timedOut
+                })
+              );
+              try {
+                ws.close();
+              } catch {}
+              clearTimeout(attachTimeout);
+              finishAttach(false);
+              return;
+            }
+            skippedNonHostTargets.delete(target.id);
+            hostConfirmed = true;
+            const entryRef = attachedTargets.get(target.id);
+            if (entryRef) entryRef.hostConfirmed = true;
+            hadAttachedTarget = true;
+            fastWatchUntilMs = 0;
+            if (!isSwarmIframe && typeof cdpRelaunchCtrl.markCdpAttached === 'function') {
+              cdpRelaunchCtrl.markCdpAttached(endpoint.channel);
+            }
+
+            console.log(
+              `[Daemon] Attached ${isSwarmIframe ? 'swarm iframe' : 'target'}: ${target.id} (${target.title || 'Untitled'}) [${endpoint.channel}]`
             );
+            if (!isSwarmIframe) {
+              await send('Target.setDiscoverTargets', { discover: true }).catch(() => {});
+              await send('Runtime.addBinding', { name: '__agRequestMetrics' });
+              await send('Runtime.addBinding', { name: '__agSyncHostThemeMode' });
+              await send('Runtime.addBinding', { name: '__agRequestPromptSuggestion' });
+              await send('Runtime.addBinding', { name: '__agGetSettingsState' });
+              await send('Runtime.addBinding', { name: '__agUpdateSettings' });
+              await send('Runtime.addBinding', { name: '__agOpenExternalUrl' });
+              await send('Runtime.addBinding', { name: '__agCheckPluginUpdate' });
+              await send('Runtime.addBinding', { name: '__agApplyPluginUpdate' });
+            }
+            await updateNewDocScript();
+            const ok = await inject();
+            if (!isSwarmIframe) {
+              const modeRes = await send('Runtime.evaluate', {
+                expression: `document.documentElement ? (document.documentElement.getAttribute('data-ag-theme-mode') || '') : ''`,
+                returnByValue: true
+              });
+              const resolvedMode = String(modeRes?.result?.result?.value || '').trim();
+              if (resolvedMode === 'dark' || resolvedMode === 'light') {
+                targetThemeModes.set(target.id, resolvedMode);
+              }
+            }
+            await syncMetricsForSession(true);
+            initialAttachDone = true;
+            clearTimeout(attachTimeout);
+            finishAttach(ok);
+          } catch {
+            clearTimeout(attachTimeout);
             try {
               ws.close();
             } catch {}
-            clearTimeout(attachTimeout);
             finishAttach(false);
-            return;
           }
-          skippedNonHostTargets.delete(target.id);
-          hostConfirmed = true;
-          const entryRef = attachedTargets.get(target.id);
-          if (entryRef) entryRef.hostConfirmed = true;
-          hadAttachedTarget = true;
-          fastWatchUntilMs = 0;
-          if (!isSwarmIframe && typeof cdpRelaunchCtrl.markCdpAttached === 'function') {
-            cdpRelaunchCtrl.markCdpAttached(endpoint.channel);
-          }
-
-          console.log(
-            `[Daemon] Attached ${isSwarmIframe ? 'swarm iframe' : 'target'}: ${target.id} (${target.title || 'Untitled'}) [${endpoint.channel}]`
-          );
-          if (!isSwarmIframe) {
-            await send('Target.setDiscoverTargets', { discover: true }).catch(() => {});
-            await send('Runtime.addBinding', { name: '__agRequestMetrics' });
-            await send('Runtime.addBinding', { name: '__agSyncHostThemeMode' });
-            await send('Runtime.addBinding', { name: '__agRequestPromptSuggestion' });
-            await send('Runtime.addBinding', { name: '__agGetSettingsState' });
-            await send('Runtime.addBinding', { name: '__agUpdateSettings' });
-            await send('Runtime.addBinding', { name: '__agOpenExternalUrl' });
-            await send('Runtime.addBinding', { name: '__agCheckPluginUpdate' });
-            await send('Runtime.addBinding', { name: '__agApplyPluginUpdate' });
-          }
-          await updateNewDocScript();
-          const ok = await inject();
-          if (!isSwarmIframe) {
-            const modeRes = await send('Runtime.evaluate', {
-              expression: `document.documentElement ? (document.documentElement.getAttribute('data-ag-theme-mode') || '') : ''`,
-              returnByValue: true
-            });
-            const resolvedMode = String(modeRes?.result?.result?.value || '').trim();
-            if (resolvedMode === 'dark' || resolvedMode === 'light') {
-              targetThemeModes.set(target.id, resolvedMode);
-            }
-          }
-          await syncMetricsForSession(true);
-          initialAttachDone = true;
-          clearTimeout(attachTimeout);
-          finishAttach(ok);
         });
 
         ws.addEventListener('message', (event) => {
@@ -828,6 +1021,7 @@ export function createCdpManager({
               return;
             }
             if (msg.method === 'Runtime.bindingCalled' && msg.params?.name === '__agRequestMetrics') {
+              if (!canUsePrivilegedBindings()) return;
               const nextIds = parseCascadeIdList(msg.params.payload);
               activeCascadeIds = nextIds;
               for (const existingCid of [...pushedSessions.keys()]) {
@@ -840,23 +1034,24 @@ export function createCdpManager({
                   const prev = pushedSessions.get(cid);
                   if (prev) pushedSessions.set(cid, { hash: '', pendingActive: prev.pendingActive });
                 }
-                syncMetricsForSession(true);
+                void syncMetricsForSession(true).catch(() => {});
               }
               return;
             }
             if (msg.method === 'Runtime.bindingCalled' && msg.params?.name === '__agSyncHostThemeMode') {
+              if (!canUsePrivilegedBindings()) return;
               const nextMode = String(msg.params.payload || '').trim();
               if (nextMode === 'dark' || nextMode === 'light') {
                 const prevMode = targetThemeModes.get(target.id);
                 targetThemeModes.set(target.id, nextMode);
                 if (prevMode !== nextMode) {
-                  relayThemeModeToChildIframes(target.id, endpoint.channel, nextMode);
+                  void relayThemeModeToChildIframes(target.id, endpoint.channel, nextMode).catch(() => {});
                 }
               }
               return;
             }
             if (msg.method === 'Runtime.bindingCalled' && msg.params?.name === '__agRequestPromptSuggestion') {
-              if (isSwarmIframe || !hostConfirmed) return;
+              if (!canUsePrivilegedBindings()) return;
               let req = {};
               try {
                 req = msg.params.payload ? JSON.parse(String(msg.params.payload)) : {};
@@ -925,7 +1120,7 @@ export function createCdpManager({
               return;
             }
             if (msg.method === 'Runtime.bindingCalled' && msg.params?.name === '__agOpenExternalUrl') {
-              if (isSwarmIframe || !hostConfirmed) return;
+              if (!canUsePrivilegedBindings()) return;
               let req = {};
               try {
                 req = msg.params.payload ? JSON.parse(String(msg.params.payload)) : {};
@@ -935,7 +1130,7 @@ export function createCdpManager({
               return;
             }
             if (msg.method === 'Runtime.bindingCalled' && msg.params?.name === '__agCheckPluginUpdate') {
-              if (isSwarmIframe || !hostConfirmed) return;
+              if (!canUsePrivilegedBindings()) return;
               let req = {};
               try {
                 req = msg.params.payload ? JSON.parse(String(msg.params.payload)) : {};
@@ -963,7 +1158,7 @@ export function createCdpManager({
               return;
             }
             if (msg.method === 'Runtime.bindingCalled' && msg.params?.name === '__agApplyPluginUpdate') {
-              if (isSwarmIframe || !hostConfirmed) return;
+              if (!canUsePrivilegedBindings()) return;
               let req = {};
               try {
                 req = msg.params.payload ? JSON.parse(String(msg.params.payload)) : {};
@@ -972,7 +1167,9 @@ export function createCdpManager({
               const ref = typeof req?.ref === 'string' && req.ref.trim() ? req.ref.trim() : 'main';
               void (async () => {
                 let out;
-                if (updateApplyInFlight) {
+                if (!isValidUpdateRef(ref)) {
+                  out = { ok: false, applied: false, error: `Invalid update ref: ${ref.slice(0, 64)}` };
+                } else if (updateApplyInFlight) {
                   out = { ok: false, applied: false, error: 'Update already in progress' };
                 } else {
                   updateApplyInFlight = true;
@@ -1007,7 +1204,7 @@ export function createCdpManager({
               return;
             }
             if (msg.method === 'Runtime.bindingCalled' && msg.params?.name === '__agGetSettingsState') {
-              if (isSwarmIframe || !hostConfirmed) return;
+              if (!canUsePrivilegedBindings()) return;
               let req = {};
               try {
                 req = msg.params.payload ? JSON.parse(String(msg.params.payload)) : {};
@@ -1092,7 +1289,7 @@ export function createCdpManager({
               return;
             }
             if (msg.method === 'Runtime.bindingCalled' && msg.params?.name === '__agUpdateSettings') {
-              if (isSwarmIframe || !hostConfirmed) return;
+              if (!canUsePrivilegedBindings()) return;
               let req = {};
               try {
                 req = msg.params.payload ? JSON.parse(String(msg.params.payload)) : {};
@@ -1189,6 +1386,19 @@ export function createCdpManager({
               msg.method === 'Page.loadEventFired' ||
               msg.method === 'Page.domContentEventFired'
             ) {
+              if (msg.method === 'Page.frameNavigated' && msg.params?.frame && !msg.params.frame.parentId && msg.params.frame.url) {
+                currentTargetUrl = String(msg.params.frame.url);
+                const { activeConfig } = bundleCtrl.getState();
+                if (!isSwarmIframe && !sharedIsAllowedOrigin(currentTargetUrl, activeConfig.allowedOrigins)) {
+                  hostConfirmed = false;
+                  const entryRef = attachedTargets.get(target.id);
+                  if (entryRef) entryRef.hostConfirmed = false;
+                  try {
+                    ws.close();
+                  } catch {}
+                  return;
+                }
+              }
               if (!msg.params?.frame || !msg.params.frame.parentId) {
                 if (navDebounceTimer) clearTimeout(navDebounceTimer);
                 navDebounceTimer = setTimeout(() => {

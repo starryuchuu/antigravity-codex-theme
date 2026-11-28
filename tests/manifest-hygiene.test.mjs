@@ -38,7 +38,8 @@ test('core/i18n.json is valid JSON with substantial localization coverage', () =
   const dict = JSON.parse(raw);
   const keys = Object.keys(dict);
   assert.ok(keys.length >= 800, `Expected >= 800 i18n entries, found ${keys.length}`);
-  assert.equal(dict.Settings || dict['Settings'] ? typeof dict['Settings'] : 'string', 'string');
+  assert.equal(typeof dict.Settings, 'string', 'core/i18n.json must include a string entry for "Settings"');
+  assert.ok(dict.Settings.trim().length > 0, 'core/i18n.json entry for "Settings" must be non-empty');
   for (const keepEn of ['Minimal', 'Low', 'Medium', 'High', 'Extra', 'Extra High', 'XHigh', 'Max', 'Orchestrator', 'Orchestrator (Carbon)', 'Orchestrator (Argon)']) {
     assert.equal(Object.prototype.hasOwnProperty.call(dict, keepEn), false, `Model/effort label "${keepEn}" should stay untranslated`);
   }

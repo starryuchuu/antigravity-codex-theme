@@ -6,9 +6,55 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 
+export const TOP_LEVEL_MANIFEST_FILES = Object.freeze([
+  'install.mjs',
+  'package.json',
+  'README.md',
+  'SKILL.md',
+  'LICENSE'
+]);
+
+const SHA256_HEX_RE = /^[a-f0-9]{64}$/i;
+
 export function sha256File(filePath) {
   const buf = fs.readFileSync(filePath);
   return crypto.createHash('sha256').update(buf).digest('hex');
+}
+
+export function hashBufferLfNormalized(buf) {
+  const raw = Buffer.isBuffer(buf) ? buf : Buffer.from(buf);
+  const text = raw.toString('utf8');
+  const lfBuf = text.includes('\r\n') ? Buffer.from(text.replace(/\r\n/g, '\n'), 'utf8') : raw;
+  return {
+    sha256: crypto.createHash('sha256').update(lfBuf).digest('hex'),
+    bytes: lfBuf.length
+  };
+}
+
+export function resolveSafeSubpath(rootDir, relPath) {
+  if (typeof relPath !== 'string') return null;
+  const trimmed = relPath.trim();
+  if (
+    !trimmed ||
+    trimmed !== relPath ||
+    trimmed.includes('\0') ||
+    trimmed.includes('\\') ||
+    trimmed.startsWith('/') ||
+    /^[a-zA-Z]:/.test(trimmed)
+  ) {
+    return null;
+  }
+  const parts = trimmed.split('/');
+  if (parts.some((seg) => !seg || seg === '.' || seg === '..')) {
+    return null;
+  }
+  const resolvedRoot = path.resolve(rootDir);
+  const resolvedTarget = path.resolve(resolvedRoot, trimmed);
+  const relBack = path.relative(resolvedRoot, resolvedTarget);
+  if (!relBack || relBack.startsWith('..') || path.isAbsolute(relBack)) {
+    return null;
+  }
+  return resolvedTarget;
 }
 
 function walkRelativeCoreFiles(coreDir, subDir = '', out = []) {
@@ -30,7 +76,8 @@ function readPackageMeta(baseDir) {
   try {
     const pkgPath = path.join(baseDir, 'package.json');
     if (fs.existsSync(pkgPath)) {
-      const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
+      const raw = fs.readFileSync(pkgPath, 'utf8').replace(/^\uFEFF/, '');
+      const pkg = JSON.parse(raw);
       return {
         name: pkg.name || 'antigravity-codex-theme',
         version: pkg.version || '1.0.0'
@@ -55,17 +102,76 @@ export function buildManifest(baseDir) {
       bytes: stat.size
     };
   }
+  const topLevel = {};
+  for (const topFile of TOP_LEVEL_MANIFEST_FILES) {
+    const p = path.join(baseDir, topFile);
+    const st = fs.lstatSync(p, { throwIfNoEntry: false });
+    if (!st || !st.isFile() || st.isSymbolicLink()) continue;
+    topLevel[topFile] = hashBufferLfNormalized(fs.readFileSync(p));
+  }
   const meta = readPackageMeta(baseDir);
   const manifest = {
     name: meta.name,
     version: meta.version,
     minNodeVersion: '22.13.0',
     fullMetricsNodeVersion: '22.13.0',
-    files: entries
+    files: entries,
+    topLevel
   };
   const manifestPath = path.join(coreDir, 'manifest.json');
-  fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2) + '\n', 'utf8');
+  const serialized = JSON.stringify(manifest, null, 2) + '\n';
+  const tmpPath = `${manifestPath}.tmp.${process.pid}.${Date.now()}`;
+  fs.writeFileSync(tmpPath, serialized, 'utf8');
+  try {
+    fs.renameSync(tmpPath, manifestPath);
+  } catch {
+    fs.writeFileSync(manifestPath, serialized, 'utf8');
+    try {
+      fs.unlinkSync(tmpPath);
+    } catch {}
+  }
   return manifest;
+}
+
+export function verifyTopLevelFileIntegrity(baseDir, fileName, manifestObj = null) {
+  const safePath = resolveSafeSubpath(baseDir, fileName);
+  if (!safePath) {
+    return { ok: false, reason: 'unsafe_path' };
+  }
+  let manifest = manifestObj;
+  if (!manifest) {
+    const manifestPath = path.join(baseDir, 'core', 'manifest.json');
+    if (!fs.existsSync(manifestPath)) {
+      return { ok: false, reason: 'missing manifest.json' };
+    }
+    try {
+      const raw = fs.readFileSync(manifestPath, 'utf8').replace(/^\uFEFF/, '');
+      manifest = JSON.parse(raw);
+    } catch (err) {
+      return { ok: false, reason: `invalid manifest.json: ${err?.message || 'parse error'}` };
+    }
+  }
+  const expectedMeta = manifest?.topLevel && typeof manifest.topLevel === 'object' ? manifest.topLevel[fileName] : null;
+  if (!expectedMeta || typeof expectedMeta.sha256 !== 'string' || !SHA256_HEX_RE.test(expectedMeta.sha256)) {
+    return { ok: false, reason: `missing topLevel hash for ${fileName}` };
+  }
+  const st = fs.lstatSync(safePath, { throwIfNoEntry: false });
+  if (!st) {
+    return { ok: false, reason: 'missing' };
+  }
+  if (!st.isFile() || st.isSymbolicLink()) {
+    return { ok: false, reason: 'unsafe_path' };
+  }
+  const rawBuf = fs.readFileSync(safePath);
+  const directSha = crypto.createHash('sha256').update(rawBuf).digest('hex');
+  if (directSha === expectedMeta.sha256) {
+    return { ok: true, sha256: directSha };
+  }
+  const lf = hashBufferLfNormalized(rawBuf);
+  if (lf.sha256 === expectedMeta.sha256) {
+    return { ok: true, sha256: lf.sha256 };
+  }
+  return { ok: false, reason: 'modified', expected: expectedMeta.sha256, actual: directSha };
 }
 
 export function verifyCoreIntegrity(baseDir) {
@@ -74,25 +180,67 @@ export function verifyCoreIntegrity(baseDir) {
   if (!fs.existsSync(manifestPath)) {
     return { ok: false, reason: 'missing manifest.json', modified: [] };
   }
-  const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+  let manifest;
+  try {
+    const raw = fs.readFileSync(manifestPath, 'utf8').replace(/^\uFEFF/, '');
+    manifest = JSON.parse(raw);
+  } catch (err) {
+    return {
+      ok: false,
+      reason: `invalid manifest.json: ${err?.message || 'parse error'}`,
+      modified: []
+    };
+  }
+  if (!manifest || typeof manifest !== 'object' || !manifest.files || typeof manifest.files !== 'object' || Array.isArray(manifest.files)) {
+    return { ok: false, reason: 'invalid manifest.json schema', modified: [] };
+  }
+
   const modified = [];
-  const expectedFiles = manifest.files || {};
+  const expectedFiles = manifest.files;
+  let realCoreDir = path.resolve(coreDir);
+  try {
+    realCoreDir = fs.realpathSync.native(coreDir);
+  } catch {}
 
   for (const [rel, meta] of Object.entries(expectedFiles)) {
-    const p = path.join(coreDir, rel);
-    if (!fs.existsSync(p)) {
+    if (!meta || typeof meta !== 'object' || typeof meta.sha256 !== 'string' || !SHA256_HEX_RE.test(meta.sha256)) {
+      modified.push({ file: rel, status: 'invalid_meta' });
+      continue;
+    }
+    const p = resolveSafeSubpath(coreDir, rel);
+    if (!p) {
+      modified.push({ file: rel, status: 'unsafe_path' });
+      continue;
+    }
+    const st = fs.lstatSync(p, { throwIfNoEntry: false });
+    if (!st) {
       modified.push({ file: rel, status: 'missing' });
+      continue;
+    }
+    if (st.isSymbolicLink() || !st.isFile()) {
+      modified.push({ file: rel, status: 'unsafe_path' });
+      continue;
+    }
+    try {
+      const realTarget = fs.realpathSync.native(p);
+      const relReal = path.relative(realCoreDir, realTarget);
+      if (!relReal || relReal.startsWith('..') || path.isAbsolute(relReal)) {
+        modified.push({ file: rel, status: 'unsafe_path' });
+        continue;
+      }
+    } catch {
+      modified.push({ file: rel, status: 'unsafe_path' });
       continue;
     }
     let actualHash = sha256File(p);
     if (actualHash !== meta.sha256) {
+      // Strictly read-only CRLF -> LF check in memory; never mutate files on disk
       try {
         const rawText = fs.readFileSync(p, 'utf8');
         if (rawText.includes('\r\n')) {
           const lfText = rawText.replace(/\r\n/g, '\n');
           const lfHash = crypto.createHash('sha256').update(Buffer.from(lfText, 'utf8')).digest('hex');
           if (lfHash === meta.sha256) {
-            fs.writeFileSync(p, lfText, 'utf8');
             actualHash = lfHash;
           }
         }

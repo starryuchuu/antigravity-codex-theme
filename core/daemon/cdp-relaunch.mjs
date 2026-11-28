@@ -7,6 +7,7 @@ import os from 'node:os';
 import { spawn, spawnSync } from 'node:child_process';
 import {
   NON_HOST_CMD_RE,
+  getCdpRelaunchGuardPath,
   isPidAlive,
   parsePosixEtimeSeconds,
   readPortFromFile,
@@ -14,14 +15,174 @@ import {
   stripUtf8Bom
 } from '../shared.mjs';
 
-export const CDP_RELAUNCH_GUARD_FILE = path.join(os.tmpdir(), 'ag-codex-cdp-relaunch-guard.json');
+export function getRelaunchGuardFilePath(customHome) {
+  return getCdpRelaunchGuardPath(customHome);
+}
+
+export const CDP_RELAUNCH_GUARD_FILE = (() => {
+  try {
+    return getCdpRelaunchGuardPath();
+  } catch {
+    return path.join(os.homedir(), '.gemini', 'antigravity', 'codex-theme', 'run', 'cdp-relaunch-guard.json');
+  }
+})();
+
+export function buildPosixPsArgs({ getuidImpl = process.getuid } = {}) {
+  if (typeof getuidImpl === 'function') {
+    const uid = getuidImpl();
+    if (Number.isInteger(uid) && uid >= 0) {
+      return ['-u', String(uid), '-ww', '-o', 'pid=,etime=,command='];
+    }
+  }
+  return ['-axww', '-o', 'pid=,etime=,command='];
+}
+
+export function validateLaunchExecutablePath(
+  targetPath,
+  {
+    platform = process.platform,
+    isAppBundle = false,
+    getuidImpl = process.getuid,
+    tmpDir = os.tmpdir(),
+    realpathSyncImpl = fs.realpathSync,
+    statSyncImpl = fs.statSync
+  } = {}
+) {
+  if (typeof targetPath !== 'string') return { ok: false, reason: 'invalid-type' };
+  const raw = targetPath.trim();
+  if (!raw || /[\x00-\x1f\x7f"'`]/.test(raw)) {
+    return { ok: false, reason: 'unsafe-characters' };
+  }
+  const pathApi = platform === 'win32' ? path.win32 : path.posix;
+  if (!pathApi.isAbsolute(raw)) {
+    return { ok: false, reason: 'not-absolute' };
+  }
+
+  let realPath;
+  try {
+    realPath = realpathSyncImpl(raw);
+  } catch {
+    return { ok: false, reason: 'not-found' };
+  }
+  if (typeof realPath !== 'string' || !realPath.trim() || /[\x00-\x1f\x7f"'`]/.test(realPath)) {
+    return { ok: false, reason: 'unsafe-realpath-characters' };
+  }
+
+  const normalizedForCheck = platform === 'win32' ? realPath.toLowerCase() : realPath;
+  const untrustedPrefixes = [];
+  if (platform === 'win32') {
+    if (tmpDir) untrustedPrefixes.push(path.win32.resolve(tmpDir).toLowerCase());
+    try {
+      if (tmpDir) untrustedPrefixes.push(realpathSyncImpl(tmpDir).toLowerCase());
+    } catch {}
+  } else {
+    untrustedPrefixes.push('/tmp', '/var/tmp', '/private/tmp', '/private/var/tmp', '/dev/shm');
+    if (tmpDir) {
+      untrustedPrefixes.push(path.posix.resolve(tmpDir));
+      try {
+        untrustedPrefixes.push(realpathSyncImpl(tmpDir));
+      } catch {}
+    }
+  }
+
+  const sep = platform === 'win32' ? '\\' : '/';
+  for (const prefix of untrustedPrefixes) {
+    if (!prefix) continue;
+    const cleanPrefix = prefix.replace(/[\\/]+$/, '');
+    if (normalizedForCheck === cleanPrefix || normalizedForCheck.startsWith(`${cleanPrefix}${sep}`)) {
+      return { ok: false, reason: 'untrusted-temp-path' };
+    }
+  }
+
+  let st;
+  try {
+    st = statSyncImpl(realPath);
+  } catch {
+    return { ok: false, reason: 'stat-failed' };
+  }
+  if (!st) return { ok: false, reason: 'stat-failed' };
+
+  const baseName = pathApi.basename(realPath);
+  if (platform === 'win32') {
+    if (!st.isFile() || !realPath.toLowerCase().endsWith('.exe')) {
+      return { ok: false, reason: 'not-win-exe' };
+    }
+    if (!/^antigravity(?:\s-\sinsiders)?\.exe$/i.test(baseName)) {
+      return { ok: false, reason: 'untrusted-exe-name' };
+    }
+    return { ok: true, realPath };
+  }
+
+  if (isAppBundle) {
+    if (!st.isDirectory() || !realPath.endsWith('.app')) {
+      return { ok: false, reason: 'not-app-bundle' };
+    }
+    if (!/^Antigravity(?:\s-\sInsiders)?\.app$/.test(baseName)) {
+      return { ok: false, reason: 'untrusted-app-name' };
+    }
+  } else {
+    if (!st.isFile()) {
+      return { ok: false, reason: 'not-regular-file' };
+    }
+    if (platform === 'darwin') {
+      if (!/^Antigravity(?:\s-\sInsiders)?$/.test(baseName)) {
+        return { ok: false, reason: 'untrusted-exe-name' };
+      }
+    } else if (!/^antigravity(?:-insiders)?$/i.test(baseName)) {
+      return { ok: false, reason: 'untrusted-exe-name' };
+    }
+  }
+
+  if ((st.mode & 0o002) !== 0) {
+    return { ok: false, reason: 'world-writable' };
+  }
+  if (typeof getuidImpl === 'function') {
+    const uid = getuidImpl();
+    if (st.uid !== 0 && st.uid !== uid) {
+      return { ok: false, reason: 'untrusted-owner' };
+    }
+  }
+
+  return { ok: true, realPath };
+}
 
 function readJsonGuardSafe(filePath) {
   try {
-    if (!fs.existsSync(filePath)) return {};
+    const st = fs.lstatSync(filePath, { throwIfNoEntry: false });
+    if (!st || st.isSymbolicLink() || !st.isFile()) return {};
     return JSON.parse(stripUtf8Bom(fs.readFileSync(filePath, 'utf8')));
   } catch {
     return {};
+  }
+}
+
+export function writeJsonGuardAtomic(filePath, data) {
+  const existing = fs.lstatSync(filePath, { throwIfNoEntry: false });
+  if (existing && (existing.isSymbolicLink() || !existing.isFile())) {
+    throw new Error(`Refusing to overwrite non-regular guard file: ${filePath}`);
+  }
+  const dir = path.dirname(filePath);
+  const dirSt = fs.lstatSync(dir, { throwIfNoEntry: false });
+  if (dirSt && dirSt.isSymbolicLink()) {
+    throw new Error(`Refusing symlink guard directory: ${dir}`);
+  }
+  if (!dirSt) {
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  }
+  const serialized = `${JSON.stringify(data, null, 2)}\n`;
+  const tmpPath = `${filePath}.tmp.${process.pid}.${Date.now()}`;
+  fs.writeFileSync(tmpPath, serialized, { encoding: 'utf8', mode: 0o600, flag: 'wx' });
+  try {
+    const checkTarget = fs.lstatSync(filePath, { throwIfNoEntry: false });
+    if (checkTarget && (checkTarget.isSymbolicLink() || !checkTarget.isFile())) {
+      throw new Error(`Refusing to replace symlink guard file: ${filePath}`);
+    }
+    fs.renameSync(tmpPath, filePath);
+  } catch (err) {
+    try {
+      fs.unlinkSync(tmpPath);
+    } catch {}
+    throw err;
   }
 }
 
@@ -102,7 +263,7 @@ export function createCdpRelaunchController() {
       reachableChannels instanceof Set ? reachableChannels.has(ch) : Boolean(ep && readPortFromFile(ep.portFile));
 
     if (process.platform === 'darwin') {
-      const res = spawnSync('ps', ['-axo', 'pid=,etime=,command='], {
+      const res = spawnSync('ps', buildPosixPsArgs(), {
         encoding: 'utf8',
         timeout: 2500
       });
@@ -245,7 +406,7 @@ export function createCdpRelaunchController() {
     }
 
     if (process.platform === 'linux') {
-      const res = spawnSync('ps', ['-axo', 'pid=,etime=,command='], {
+      const res = spawnSync('ps', buildPosixPsArgs(), {
         encoding: 'utf8',
         timeout: 2500
       });
@@ -282,7 +443,8 @@ export function createCdpRelaunchController() {
 
   function markCdpAttached(channel = 'stable') {
     try {
-      const guard = readJsonGuardSafe(CDP_RELAUNCH_GUARD_FILE);
+      const guardFile = getRelaunchGuardFilePath();
+      const guard = readJsonGuardSafe(guardFile);
       const lastRelaunchAtMs = Number(guard.lastRelaunchAtMs) || 0;
       const lastAttachedAtMs = Number(guard.lastAttachedAtMs) || 0;
       if (lastRelaunchAtMs > 0 && lastAttachedAtMs < lastRelaunchAtMs) {
@@ -290,7 +452,7 @@ export function createCdpRelaunchController() {
           lastAttachedAtMs: Date.now(),
           lastAttachedChannel: channel
         });
-        fs.writeFileSync(CDP_RELAUNCH_GUARD_FILE, `${JSON.stringify(nextGuard, null, 2)}\n`, 'utf8');
+        writeJsonGuardAtomic(guardFile, nextGuard);
       }
     } catch {}
   }
@@ -328,7 +490,14 @@ export function createCdpRelaunchController() {
           windowSec: 15,
           procElapsedSec: proc.elapsedSec
         });
-      const guard = readJsonGuardSafe(CDP_RELAUNCH_GUARD_FILE);
+      const guardFile = (() => {
+        try {
+          return getRelaunchGuardFilePath();
+        } catch {
+          return CDP_RELAUNCH_GUARD_FILE;
+        }
+      })();
+      const guard = readJsonGuardSafe(guardFile);
       const decision = evaluateColdStartDecision({
         proc,
         hasActivePort,
@@ -356,6 +525,20 @@ export function createCdpRelaunchController() {
         continue;
       }
 
+      const validExe = proc.exePath ? validateLaunchExecutablePath(proc.exePath, { isAppBundle: false }) : { ok: false, reason: 'missing-exe' };
+      const requireDarwinApp = process.platform === 'darwin' && Boolean(proc.appPath);
+      const validApp = requireDarwinApp
+        ? validateLaunchExecutablePath(proc.appPath, { isAppBundle: true })
+        : { ok: false, reason: 'no-app-bundle' };
+      if ((requireDarwinApp && (!validApp.ok || !validExe.ok)) || (!requireDarwinApp && !validExe.ok)) {
+        const failReason = requireDarwinApp && !validApp.ok ? validApp.reason : validExe.reason;
+        ignoredUnflaggedHostPids.add(proc.pid);
+        console.warn(
+          `[Daemon] Refusing cold-start auto-relaunch for PID ${proc.pid}: untrusted executable path (${failReason}).`
+        );
+        continue;
+      }
+
       isCdpRelaunching = true;
       try {
         ignoredUnflaggedHostPids.add(proc.pid);
@@ -368,7 +551,7 @@ export function createCdpRelaunchController() {
           handledPids: Array.from(new Set([...handledPids.slice(-15), proc.pid]))
         };
         try {
-          fs.writeFileSync(CDP_RELAUNCH_GUARD_FILE, `${JSON.stringify(nextGuard, null, 2)}\n`, 'utf8');
+          writeJsonGuardAtomic(guardFile, nextGuard);
         } catch {}
 
         if (process.platform === 'win32') {
@@ -401,16 +584,19 @@ export function createCdpRelaunchController() {
         }
         sleepSync(180);
 
-        if (process.platform === 'darwin' && proc.appPath) {
-          spawnSync('/usr/bin/open', ['-a', proc.appPath, '--args', '--remote-debugging-port=0'], {
+        if (process.platform === 'darwin' && validApp.ok) {
+          spawnSync('/usr/bin/open', ['-a', validApp.realPath, '--args', '--remote-debugging-port=0'], {
             stdio: 'ignore',
             timeout: 5000
           });
-        } else if (proc.exePath) {
-          const child = spawn(proc.exePath, ['--remote-debugging-port=0'], {
+        } else if (validExe.ok) {
+          const child = spawn(validExe.realPath, ['--remote-debugging-port=0'], {
             detached: true,
             stdio: 'ignore',
             windowsHide: false
+          });
+          child.on('error', (spawnErr) => {
+            console.error(`[Daemon] Cold-start auto-relaunch spawn error for PID ${proc.pid}:`, spawnErr?.message || spawnErr);
           });
           child.unref();
         }

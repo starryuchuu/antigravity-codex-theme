@@ -619,6 +619,14 @@ export function createSshRemoteController({
   const workers = new Map();
   const workerInitInFlight = new Map();
   const deployBackoffUntil = new Map();
+  let stopped = false;
+  let allowedHosts = null;
+
+  function isHostAllowedNow(host) {
+    if (stopped) return false;
+    if (allowedHosts instanceof Set && !allowedHosts.has(host)) return false;
+    return true;
+  }
 
   function setSessionState(cid, state) {
     if (sessionMap.has(cid)) sessionMap.delete(cid);
@@ -629,7 +637,7 @@ export function createSshRemoteController({
     }
   }
 
-  function closeWorker(host, targetWorker = null) {
+  function closeWorker(host, targetWorker = null, closeReason = 'closed') {
     const w = targetWorker || workers.get(host);
     if (!w) return;
     if (workers.get(host) === w) {
@@ -648,7 +656,7 @@ export function createSshRemoteController({
     if (w.resolveReady) {
       const rr = w.resolveReady;
       w.resolveReady = null;
-      rr({ ok: false, reason: 'closed' });
+      rr({ ok: false, reason: closeReason });
     }
     if (w.activeReq) {
       const req = w.activeReq;
@@ -664,7 +672,7 @@ export function createSshRemoteController({
   }
 
   function deployRemoteScript(host) {
-    if (!validateSshHost(host)) return Promise.resolve(false);
+    if (!validateSshHost(host) || !isHostAllowedNow(host)) return Promise.resolve(false);
     const now = Date.now();
     if (now < (deployBackoffUntil.get(host) || 0)) {
       return Promise.resolve(false);
@@ -694,6 +702,18 @@ export function createSshRemoteController({
         return;
       }
 
+      if (typeof child.stdin?.on === 'function') {
+        child.stdin.on('error', () => {
+          terminateChildCleanly(child, killTimeoutMs);
+          done(false);
+        });
+      }
+      if (typeof child.stdout?.on === 'function') {
+        child.stdout.on('error', () => {});
+      }
+      if (typeof child.stderr?.on === 'function') {
+        child.stderr.on('error', () => {});
+      }
       if (child.stdout && typeof child.stdout.resume === 'function') child.stdout.resume();
       if (child.stderr && typeof child.stderr.resume === 'function') child.stderr.resume();
 
@@ -731,6 +751,14 @@ export function createSshRemoteController({
       return null;
     }
 
+    if (typeof child.stdout?.on === 'function') {
+      child.stdout.on('error', () => {
+        closeWorker(host, worker);
+      });
+    }
+    if (typeof child.stderr?.on === 'function') {
+      child.stderr.on('error', () => {});
+    }
     if (child.stderr && typeof child.stderr.resume === 'function') {
       child.stderr.resume();
     }
@@ -749,6 +777,12 @@ export function createSshRemoteController({
       resolveReady: null,
       readyPromise: null
     };
+
+    if (typeof child.stdin?.on === 'function') {
+      child.stdin.on('error', () => {
+        closeWorker(host, worker);
+      });
+    }
 
     const bumpIdleTimer = () => {
       if (worker.idleTimer) clearTimeout(worker.idleTimer);
@@ -894,21 +928,22 @@ export function createSshRemoteController({
         }
       }
 
+      if (!isHostAllowedNow(host)) return null;
       const first = startPersistentWorker(host);
       if (!first) return null;
       const firstRes = await first.readyPromise;
-      if (firstRes?.ok && workers.get(host) === first && !first.closed) {
+      if (firstRes?.ok && workers.get(host) === first && !first.closed && isHostAllowedNow(host)) {
         return first;
       }
 
       // Missing helper script or outdated rev: install plain-text script once, then restart worker
-      if (firstRes?.reason === 'closed' || firstRes?.reason === 'rev_mismatch') {
+      if (isHostAllowedNow(host) && (firstRes?.reason === 'closed' || firstRes?.reason === 'rev_mismatch')) {
         const deployed = await deployRemoteScript(host);
-        if (!deployed) return null;
+        if (!deployed || !isHostAllowedNow(host)) return null;
         const second = startPersistentWorker(host);
         if (!second) return null;
         const secondRes = await second.readyPromise;
-        if (secondRes?.ok && workers.get(host) === second && !second.closed) {
+        if (secondRes?.ok && workers.get(host) === second && !second.closed && isHostAllowedNow(host)) {
           return second;
         }
       }
@@ -1011,6 +1046,8 @@ export function createSshRemoteController({
     // Strictly opt-in: only probe hosts explicitly listed in user config `sshHosts`.
     const hosts = normalizeSshHosts(sshHosts);
     if (hosts.length === 0) return null;
+    stopped = false;
+    allowedHosts = new Set(hosts);
 
     const now = Date.now();
     const cooldownUntil = notFoundUntil.get(cid) || 0;
@@ -1037,17 +1074,21 @@ export function createSshRemoteController({
       stop();
       return;
     }
+    stopped = false;
     const allowed = new Set(normalizeSshHosts(sshHosts));
+    allowedHosts = allowed;
     for (const host of [...workers.keys()]) {
       if (!allowed.has(host)) {
-        closeWorker(host);
+        closeWorker(host, null, 'stopped');
       }
     }
   }
 
   function stop() {
+    stopped = true;
+    allowedHosts = new Set();
     for (const host of [...workers.keys()]) {
-      closeWorker(host);
+      closeWorker(host, null, 'stopped');
     }
   }
 

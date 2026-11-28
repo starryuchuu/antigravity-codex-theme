@@ -7,6 +7,7 @@ import os from 'node:os';
 import { execSync, spawn, spawnSync } from 'node:child_process';
 import {
   findRunningDaemonPids,
+  getDaemonLogPaths,
   getDaemonPidCandidateDirs,
   inspectDaemonPidStatus,
   isPidAlive,
@@ -20,8 +21,8 @@ export const SERVICE_IDS = Object.freeze({
   wrapperFileName: 'antigravity-codex-daemon.mjs',
   pidPrefix: 'ag-codex-daemon-',
   macLabel: 'com.antigravity.codex-theme',
-  macLogOut: '/tmp/antigravity-codex-daemon.log',
-  macLogErr: '/tmp/antigravity-codex-daemon.err',
+  macLogOut: path.join(os.homedir(), 'Library', 'Logs', 'antigravity-codex-theme', 'daemon.log'),
+  macLogErr: path.join(os.homedir(), 'Library', 'Logs', 'antigravity-codex-theme', 'daemon.err'),
   linuxUnit: 'antigravity-codex-theme.service',
   winTaskName: 'AntigravityCodexThemeDaemon',
   winVbsName: 'AntigravityCodexThemeDaemon.vbs'
@@ -29,16 +30,38 @@ export const SERVICE_IDS = Object.freeze({
 
 const LEGACY_PID_PREFIXES = ['ag-theme-daemon-', 'ag-codex-daemon-'];
 const LEGACY_MAC_LABELS = ['com.antigravity.customfont', 'com.antigravity.theme'];
-const LEGACY_EXTRA_PATTERNS = ['theme-patch', 'antigravity-font-daemon.mjs', 'antigravity-codex-daemon.mjs'];
+const LEGACY_EXTRA_PATTERNS = ['antigravity-font-daemon.mjs', 'antigravity-codex-daemon.mjs'];
+
+export function escapeXml(str) {
+  return String(str ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&apos;');
+}
+
+export function escapeSystemdExecArg(str) {
+  return (
+    '"' +
+    String(str ?? '')
+      .replace(/\\/g, '\\\\')
+      .replace(/"/g, '\\"')
+      .replace(/%/g, '%%')
+      .replace(/[\r\n]/g, '') +
+    '"'
+  );
+}
 
 function bootoutMacLabel(uid, label) {
   try {
-    execSync(`launchctl bootout gui/${uid}/${label} 2>/dev/null || true`);
+    spawnSync('launchctl', ['bootout', `gui/${uid}/${label}`], { stdio: 'ignore', timeout: 5000 });
   } catch {}
   for (let i = 0; i < 12; i += 1) {
     try {
-      execSync(`launchctl print gui/${uid}/${label} >/dev/null 2>&1`);
-      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 150);
+      const pr = spawnSync('launchctl', ['print', `gui/${uid}/${label}`], { stdio: 'ignore', timeout: 3000 });
+      if (pr.error || pr.status !== 0) break;
+      sleepSync(150);
     } catch {
       break;
     }
@@ -64,14 +87,33 @@ export function stopActiveSystemService({ platform = process.platform } = {}) {
   }
 }
 
+export function getServicePidCandidateDirs({ platform = process.platform, homeDir = os.homedir() } = {}) {
+  const pathApi = platform === 'win32' ? path.win32 : path.posix;
+  const privateRunDir = pathApi.join(homeDir, '.gemini', 'antigravity', SERVICE_IDS.installDirName, 'run');
+  const raw = [privateRunDir, ...getDaemonPidCandidateDirs({ platform, homeDir })];
+  const seen = new Set();
+  const out = [];
+  for (const item of raw) {
+    const trimmed = String(item || '').trim();
+    if (!trimmed) continue;
+    const normalized = trimmed.replace(/[\\/]+$/, '') || trimmed;
+    const key = platform === 'win32' ? normalized.replace(/\//g, '\\').toLowerCase() : normalized;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(normalized);
+  }
+  return out;
+}
+
 export function stopRunningDaemonProcesses({
   platform = process.platform,
-  pidDirs = getDaemonPidCandidateDirs({ platform }),
+  pidDirs = getServicePidCandidateDirs({ platform }),
   excludePids = [process.pid],
   findRunningDaemonPidsImpl = findRunningDaemonPids,
   inspectDaemonPidStatusImpl = inspectDaemonPidStatus,
   terminateDaemonPidsImpl = terminateDaemonPids,
-  isPidAliveImpl = isPidAlive
+  isPidAliveImpl = isPidAlive,
+  lstatSyncImpl = fs.lstatSync
 } = {}) {
   const excludeSet = new Set(
     (Array.isArray(excludePids) ? excludePids : []).map((p) => Number(p)).filter((p) => Number.isInteger(p) && p > 0)
@@ -83,6 +125,8 @@ export function stopRunningDaemonProcesses({
       for (const f of fs.readdirSync(dir)) {
         if (LEGACY_PID_PREFIXES.some((prefix) => f.startsWith(prefix)) && f.endsWith('.pid')) {
           const pidPath = path.join(dir, f);
+          const st = lstatSyncImpl(pidPath, { throwIfNoEntry: false });
+          if (!st || st.isSymbolicLink() || !st.isFile()) continue;
           let pid = NaN;
           try {
             pid = parseInt(fs.readFileSync(pidPath, 'utf8').trim(), 10);
@@ -149,7 +193,10 @@ export function stopRunningDaemonProcesses({
       (!stillAliveSet.has(pid) && !isPidAliveImpl(pid));
     if (confirmedGoneOrNonDaemon) {
       try {
-        fs.unlinkSync(pidPath);
+        const unlinkSt = lstatSyncImpl(pidPath, { throwIfNoEntry: false });
+        if (unlinkSt && !unlinkSt.isSymbolicLink() && unlinkSt.isFile()) {
+          fs.unlinkSync(pidPath);
+        }
       } catch {}
     }
   }
@@ -256,18 +303,22 @@ export function registerSystemService(
     fs.mkdirSync(launchAgentsDir, { recursive: true });
     const label = SERVICE_IDS.macLabel;
     const activePlist = path.join(launchAgentsDir, `${label}.plist`);
+    const macLogs = getDaemonLogPaths(home, { platform: 'darwin' }) || {
+      out: SERVICE_IDS.macLogOut,
+      err: SERVICE_IDS.macLogErr
+    };
 
     const plistContent = `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
     <key>Label</key>
-    <string>${label}</string>
+    <string>${escapeXml(label)}</string>
     <key>ProgramArguments</key>
     <array>
-        <string>${nodeExecPath}</string>
+        <string>${escapeXml(nodeExecPath)}</string>
         <string>--disable-warning=ExperimentalWarning</string>
-        <string>${wrapperDaemon}</string>
+        <string>${escapeXml(wrapperDaemon)}</string>
     </array>
     <key>EnvironmentVariables</key>
     <dict>
@@ -283,9 +334,9 @@ export function registerSystemService(
     <key>ThrottleInterval</key>
     <integer>2</integer>
     <key>StandardOutPath</key>
-    <string>${SERVICE_IDS.macLogOut}</string>
+    <string>${escapeXml(macLogs.out)}</string>
     <key>StandardErrorPath</key>
-    <string>${SERVICE_IDS.macLogErr}</string>
+    <string>${escapeXml(macLogs.err)}</string>
 </dict>
 </plist>
 `;
@@ -294,12 +345,8 @@ export function registerSystemService(
       const uid = process.getuid ? process.getuid() : 501;
       let alreadyLoaded = false;
       if (fromManagedService) {
-        try {
-          execSync(`launchctl print gui/${uid}/${label} >/dev/null 2>&1`);
-          alreadyLoaded = true;
-        } catch {
-          alreadyLoaded = false;
-        }
+        const pr = spawnSync('launchctl', ['print', `gui/${uid}/${label}`], { stdio: 'ignore', timeout: 3000 });
+        alreadyLoaded = !pr.error && pr.status === 0;
       }
       if (fromManagedService && alreadyLoaded) {
         // Running inside the active LaunchAgent job (e.g., self-update from settings panel).
@@ -326,19 +373,23 @@ export function registerSystemService(
       bootoutMacLabel(uid, label);
       let bootstrapped = false;
       for (let attempt = 0; attempt < 6; attempt += 1) {
-        try {
-          execSync(`launchctl bootstrap gui/${uid} "${activePlist}" 2>/dev/null || launchctl load -w "${activePlist}" 2>/dev/null`);
+        const bs = spawnSync('launchctl', ['bootstrap', `gui/${uid}`, activePlist], { stdio: 'ignore', timeout: 5000 });
+        if (!bs.error && bs.status === 0) {
           bootstrapped = true;
           break;
-        } catch {
-          Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 250);
         }
+        const ld = spawnSync('launchctl', ['load', '-w', activePlist], { stdio: 'ignore', timeout: 5000 });
+        if (!ld.error && ld.status === 0) {
+          bootstrapped = true;
+          break;
+        }
+        sleepSync(250);
       }
       if (!bootstrapped) {
         console.warn(`[WARN] LaunchAgent bootstrap failed for ${label}; trying load -w fallback`);
-        execSync(`launchctl load -w "${activePlist}" || true`);
+        spawnSync('launchctl', ['load', '-w', activePlist], { stdio: 'ignore', timeout: 5000 });
       }
-      execSync(`launchctl kickstart -k gui/${uid}/${label} 2>/dev/null || true`);
+      spawnSync('launchctl', ['kickstart', '-k', `gui/${uid}/${label}`], { stdio: 'ignore', timeout: 5000 });
     } catch {}
     return { platform: 'darwin', serviceFile: activePlist, label, nodeExecPath, runningNow: true };
   }
@@ -352,7 +403,7 @@ Description=Antigravity Codex Theme, Localization & Telemetry Daemon
 After=default.target
 
 [Service]
-ExecStart="${nodeExecPath}" --disable-warning=ExperimentalWarning "${wrapperDaemon}"
+ExecStart=${escapeSystemdExecArg(nodeExecPath)} --disable-warning=ExperimentalWarning ${escapeSystemdExecArg(wrapperDaemon)}
 Restart=always
 RestartSec=3
 KillMode=process
@@ -536,17 +587,14 @@ export function restartSystemService(targetDir, realDaemon, wrapperDaemon) {
     try {
       if (fs.existsSync(activePlist)) {
         for (let attempt = 0; attempt < 6; attempt += 1) {
-          try {
-            execSync(
-              `launchctl bootstrap gui/${uid} "${activePlist}" 2>/dev/null || launchctl load -w "${activePlist}" 2>/dev/null`
-            );
-            break;
-          } catch {
-            Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 250);
-          }
+          const bs = spawnSync('launchctl', ['bootstrap', `gui/${uid}`, activePlist], { stdio: 'ignore', timeout: 5000 });
+          if (!bs.error && bs.status === 0) break;
+          const ld = spawnSync('launchctl', ['load', '-w', activePlist], { stdio: 'ignore', timeout: 5000 });
+          if (!ld.error && ld.status === 0) break;
+          sleepSync(250);
         }
       }
-      execSync(`launchctl kickstart -k gui/${uid}/${SERVICE_IDS.macLabel} 2>/dev/null || true`);
+      spawnSync('launchctl', ['kickstart', '-k', `gui/${uid}/${SERVICE_IDS.macLabel}`], { stdio: 'ignore', timeout: 5000 });
     } catch {}
   } else if (process.platform === 'linux') {
     try {

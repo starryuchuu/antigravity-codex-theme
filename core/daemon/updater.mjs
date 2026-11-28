@@ -19,10 +19,24 @@ export const UPDATE_REPO = Object.freeze({
 });
 
 const SAFE_REL_PATH_RE = /^[a-zA-Z0-9][a-zA-Z0-9._/-]{0,180}$/;
+const STRICT_SEMVER_TAG_RE = /^v?\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/;
+const SHA256_HEX_RE = /^[0-9a-f]{64}$/i;
 const TOP_LEVEL_SYNC_FILES = ['package.json', 'install.mjs', 'SKILL.md', 'README.md', 'LICENSE'];
+
+export function isValidUpdateRef(ref) {
+  if (typeof ref !== 'string') return false;
+  const s = ref.trim();
+  if (!s || s.length > 64 || s.includes('..') || s.includes('/') || s.includes('\\') || /[\x00-\x1f\x7f\s]/.test(s)) {
+    return false;
+  }
+  return s === UPDATE_REPO.branch || STRICT_SEMVER_TAG_RE.test(s);
+}
 
 export function buildRawGitHubUrl(relPath, ref = UPDATE_REPO.branch) {
   const cleanRef = String(ref || UPDATE_REPO.branch).trim();
+  if (!isValidUpdateRef(cleanRef)) {
+    throw new Error(`Invalid update ref: ${cleanRef.slice(0, 64)}`);
+  }
   const cleanPath = String(relPath || '').replace(/^\/+/, '');
   return `https://raw.githubusercontent.com/${UPDATE_REPO.owner}/${UPDATE_REPO.name}/${encodeURIComponent(cleanRef)}/${cleanPath}`;
 }
@@ -220,14 +234,29 @@ export async function checkForUpdates({
 }
 
 function copyDirRecursive(src, dest) {
+  const srcRootStat = fs.lstatSync(src);
+  if (srcRootStat.isSymbolicLink() || !srcRootStat.isDirectory()) {
+    throw new Error(`Refusing non-directory or symlink copy source: ${src}`);
+  }
+  const destRootStat = fs.lstatSync(dest, { throwIfNoEntry: false });
+  if (destRootStat && destRootStat.isSymbolicLink()) {
+    throw new Error(`Refusing symlink copy destination: ${dest}`);
+  }
   fs.mkdirSync(dest, { recursive: true });
   for (const item of fs.readdirSync(src)) {
     const s = path.join(src, item);
     const d = path.join(dest, item);
-    const st = fs.statSync(s);
+    const st = fs.lstatSync(s);
+    if (st.isSymbolicLink()) {
+      throw new Error(`Refusing symlink during update copy: ${s}`);
+    }
+    const dstSt = fs.lstatSync(d, { throwIfNoEntry: false });
+    if (dstSt && dstSt.isSymbolicLink()) {
+      throw new Error(`Refusing to overwrite symlink destination: ${d}`);
+    }
     if (st.isDirectory()) {
       copyDirRecursive(s, d);
-    } else {
+    } else if (st.isFile()) {
       fs.copyFileSync(s, d);
     }
   }
@@ -265,19 +294,38 @@ export async function applyPluginUpdate({
   ref = UPDATE_REPO.branch,
   fetchJson = defaultFetchJson,
   fetchBuffer = defaultFetchBuffer,
-  scheduleRestart = true
+  scheduleRestart = true,
+  requireVerifiedInstaller = scheduleRestart,
+  allowDowngrade = false
 } = {}) {
-  const cleanRef = /^[a-zA-Z0-9._/-]{1,64}$/.test(String(ref || '')) ? String(ref) : UPDATE_REPO.branch;
+  const rawRef = ref === undefined || ref === null || String(ref).trim() === '' ? UPDATE_REPO.branch : String(ref).trim();
   const installed = readInstalledManifest(targetDir);
   const targetCore = path.join(targetDir, 'core');
   const backupsDir = path.join(targetDir, 'backups');
   const targetPrev = path.join(targetDir, 'core.prev');
-  const stageDir = path.join(targetDir, `.update-stage-${Date.now()}`);
+  const stageDir = path.join(targetDir, `.update-stage-${process.pid}-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`);
 
   try {
+    if (!isValidUpdateRef(rawRef)) {
+      throw new Error(`Invalid update ref: ${rawRef.slice(0, 64)}`);
+    }
+    const cleanRef = rawRef;
+
     const remoteManifest = await fetchJson(buildRawGitHubUrl('core/manifest.json', cleanRef), { timeoutMs: 12000 });
     if (!remoteManifest || typeof remoteManifest !== 'object' || !remoteManifest.files || typeof remoteManifest.files !== 'object') {
       throw new Error('Invalid remote core/manifest.json');
+    }
+
+    if (
+      !allowDowngrade &&
+      installed.version &&
+      installed.version !== '0.0.0' &&
+      typeof remoteManifest.version === 'string' &&
+      parseSemver(remoteManifest.version) &&
+      parseSemver(installed.version) &&
+      compareSemver(remoteManifest.version, installed.version) < 0
+    ) {
+      throw new Error(`Refusing version downgrade: remote ${remoteManifest.version} < installed ${installed.version}`);
     }
 
     const entries = Object.entries(remoteManifest.files);
@@ -319,7 +367,7 @@ export async function applyPluginUpdate({
 
     const verifiedManifestFiles = {};
     await runPool(selectedEntries, 6, async ([rel, meta]) => {
-      if (!meta || typeof meta.sha256 !== 'string') {
+      if (!meta || typeof meta.sha256 !== 'string' || !SHA256_HEX_RE.test(meta.sha256)) {
         throw new Error(`Missing sha256 metadata for core/${rel}`);
       }
       const rawBuf = await fetchBuffer(buildRawGitHubUrl(`core/${rel}`, cleanRef), { timeoutMs: 15000 });
@@ -333,23 +381,58 @@ export async function applyPluginUpdate({
       verifiedManifestFiles[rel] = { sha256: meta.sha256, bytes: check.buf.length };
     });
 
-    const finalManifest = Object.assign({}, remoteManifest, { files: verifiedManifestFiles });
-    fs.writeFileSync(path.join(stageCore, 'manifest.json'), JSON.stringify(finalManifest, null, 2) + '\n', 'utf8');
-
-    // Download top-level scripts/docs (best-effort for docs, verified JSON for package.json)
+    // Fail-closed SHA-256 verification for top-level files (especially install.mjs and package.json)
+    const remoteTopLevel =
+      remoteManifest.topLevel && typeof remoteManifest.topLevel === 'object' ? remoteManifest.topLevel : null;
     const stageTop = path.join(stageDir, 'top');
     fs.mkdirSync(stageTop, { recursive: true });
+    const verifiedTopLevel = {};
+
     for (const topFile of TOP_LEVEL_SYNC_FILES) {
-      try {
-        const buf = await fetchBuffer(buildRawGitHubUrl(topFile, cleanRef), { timeoutMs: 10000 });
-        if (topFile === 'package.json') {
-          JSON.parse(buf.toString('utf8'));
+      const topMeta =
+        remoteTopLevel && Object.prototype.hasOwnProperty.call(remoteTopLevel, topFile)
+          ? remoteTopLevel[topFile]
+          : null;
+      const expectedSha =
+        topMeta && typeof topMeta.sha256 === 'string' && SHA256_HEX_RE.test(topMeta.sha256)
+          ? topMeta.sha256.toLowerCase()
+          : '';
+
+      if (!expectedSha) {
+        if (topFile === 'install.mjs' && requireVerifiedInstaller) {
+          throw new Error('Missing SHA-256 metadata for topLevel install.mjs');
         }
-        fs.writeFileSync(path.join(stageTop, topFile), buf);
-      } catch {
-        // Non-fatal for auxiliary doc files
+        continue;
       }
+
+      let rawTopBuf;
+      try {
+        rawTopBuf = await fetchBuffer(buildRawGitHubUrl(topFile, cleanRef), { timeoutMs: 10000 });
+      } catch (fetchErr) {
+        if (topFile === 'install.mjs') {
+          throw new Error(`Failed to fetch verified install.mjs: ${fetchErr?.message || fetchErr}`);
+        }
+        continue;
+      }
+
+      const check = verifyBufferSha256(rawTopBuf, expectedSha);
+      if (!check.ok) {
+        throw new Error(`SHA-256 mismatch for ${topFile}`);
+      }
+      if (topFile === 'package.json') {
+        JSON.parse(check.buf.toString('utf8'));
+      }
+      fs.writeFileSync(path.join(stageTop, topFile), check.buf);
+      verifiedTopLevel[topFile] = { sha256: expectedSha, bytes: check.buf.length };
     }
+
+    const finalManifest = Object.assign(
+      {},
+      remoteManifest,
+      { files: verifiedManifestFiles },
+      remoteTopLevel ? { topLevel: Object.assign({}, remoteTopLevel, verifiedTopLevel) } : {}
+    );
+    fs.writeFileSync(path.join(stageCore, 'manifest.json'), JSON.stringify(finalManifest, null, 2) + '\n', 'utf8');
 
     // Create rollback backup before modifying core/
     let backupDir = null;
@@ -362,14 +445,38 @@ export async function applyPluginUpdate({
       copyDirRecursive(targetCore, targetPrev);
     }
 
-    // Replace core/ atomically from verified staging copy (never touches user/)
-    fs.rmSync(targetCore, { recursive: true, force: true });
-    copyDirRecursive(stageCore, targetCore);
+    // Replace core/ atomically via rename swap (never touches user/)
+    const oldCoreSwap = path.join(targetDir, `.core-old-${process.pid}-${Date.now()}`);
+    let movedOldCore = false;
+    try {
+      if (fs.existsSync(targetCore)) {
+        fs.renameSync(targetCore, oldCoreSwap);
+        movedOldCore = true;
+      }
+      fs.renameSync(stageCore, targetCore);
+    } catch (swapErr) {
+      if (movedOldCore && !fs.existsSync(targetCore) && fs.existsSync(oldCoreSwap)) {
+        try {
+          fs.renameSync(oldCoreSwap, targetCore);
+        } catch {}
+      }
+      throw swapErr;
+    }
+    if (movedOldCore) {
+      try {
+        fs.rmSync(oldCoreSwap, { recursive: true, force: true });
+      } catch {}
+    }
 
     for (const topFile of TOP_LEVEL_SYNC_FILES) {
       const stagedTopFile = path.join(stageTop, topFile);
+      const dstTopFile = path.join(targetDir, topFile);
       if (fs.existsSync(stagedTopFile)) {
-        fs.copyFileSync(stagedTopFile, path.join(targetDir, topFile));
+        const dstStat = fs.lstatSync(dstTopFile, { throwIfNoEntry: false });
+        if (dstStat && dstStat.isSymbolicLink()) {
+          throw new Error(`Refusing to overwrite symlink top-level file: ${dstTopFile}`);
+        }
+        fs.copyFileSync(stagedTopFile, dstTopFile);
       } else if (topFile === 'package.json') {
         // Keep local package.json version aligned with remoteManifest.version even if package.json fetch failed
         const localPkgPath = path.join(targetDir, 'package.json');
@@ -391,35 +498,44 @@ export async function applyPluginUpdate({
 
     if (scheduleRestart) {
       const installScript = path.join(targetDir, 'install.mjs');
-      if (fs.existsSync(installScript)) {
-        setTimeout(() => {
-          let logFd = null;
-          try {
-            try {
-              logFd = fs.openSync(path.join(targetDir, 'last-update.log'), 'w');
-            } catch {
-              logFd = null;
-            }
-            const child = spawn(
-              process.execPath,
-              ['--disable-warning=ExperimentalWarning', installScript, 'install', '--target-dir', targetDir, '--from-updater'],
-              {
-                detached: true,
-                stdio: logFd !== null ? ['ignore', logFd, logFd] : 'ignore',
-                windowsHide: true,
-                env: Object.assign({}, process.env, { AG_FROM_DAEMON_UPDATER: '1' })
-              }
-            );
-            child.unref();
-          } catch {} finally {
-            if (logFd !== null) {
-              try {
-                fs.closeSync(logFd);
-              } catch {}
-            }
-          }
-        }, 350);
+      const expectedInstallSha = verifiedTopLevel['install.mjs']?.sha256 || '';
+      if (!expectedInstallSha || !fs.existsSync(installScript)) {
+        throw new Error('Refusing restart: verified install.mjs is unavailable');
       }
+      const installCheck = verifyBufferSha256(fs.readFileSync(installScript), expectedInstallSha);
+      if (!installCheck.ok) {
+        throw new Error('Refusing restart: install.mjs failed pre-exec SHA-256 verification');
+      }
+      setTimeout(() => {
+        let logFd = null;
+        try {
+          try {
+            logFd = fs.openSync(path.join(targetDir, 'last-update.log'), 'w');
+          } catch {
+            logFd = null;
+          }
+          const child = spawn(
+            process.execPath,
+            ['--disable-warning=ExperimentalWarning', installScript, 'install', '--target-dir', targetDir, '--from-updater'],
+            {
+              detached: true,
+              stdio: logFd !== null ? ['ignore', logFd, logFd] : 'ignore',
+              windowsHide: true,
+              env: Object.assign({}, process.env, { AG_FROM_DAEMON_UPDATER: '1' })
+            }
+          );
+          child.on('error', (spawnErr) => {
+            console.error('[Updater] Failed to spawn install.mjs:', spawnErr?.message || spawnErr);
+          });
+          child.unref();
+        } catch {} finally {
+          if (logFd !== null) {
+            try {
+              fs.closeSync(logFd);
+            } catch {}
+          }
+        }
+      }, 350);
     }
 
     return {

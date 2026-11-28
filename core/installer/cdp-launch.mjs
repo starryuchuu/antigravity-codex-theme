@@ -7,15 +7,185 @@ import os from 'node:os';
 import { spawn, spawnSync } from 'node:child_process';
 import {
   NON_HOST_CMD_RE,
+  getCdpRelaunchGuardPath,
   isPidAlive,
   parsePosixEtimeSeconds,
   sleepSync,
   stripUtf8Bom
 } from '../shared.mjs';
 
-export const CDP_RELAUNCH_GUARD_FILE = path.join(os.tmpdir(), 'ag-codex-cdp-relaunch-guard.json');
+export const CDP_RELAUNCH_GUARD_FILE = path.join(
+  os.homedir(),
+  '.gemini',
+  'antigravity',
+  'codex-theme',
+  'run',
+  'cdp-relaunch-guard.json'
+);
 const MAC_LAUNCHER_BUNDLE_PREFIX = 'com.antigravity.codex-theme.launcher';
 const LINUX_DESKTOP_MARKER = '# X-Antigravity-Codex-Theme=1';
+const UNSAFE_TARGET_PATH_RE = /[\x00-\x1f\x7f"'`;$|&<>]/;
+
+export function buildPosixPsArgs({ uid = typeof process.getuid === 'function' ? process.getuid() : null } = {}) {
+  if (Number.isInteger(uid) && uid >= 0) {
+    return ['-u', String(uid), '-ww', '-o', 'pid=,etime=,command='];
+  }
+  return ['-xww', '-o', 'pid=,etime=,command='];
+}
+
+export function buildMacQuitOsascriptArgs(appPath) {
+  return [
+    '-e',
+    'on run argv',
+    '-e',
+    'tell application (item 1 of argv) to quit',
+    '-e',
+    'end run',
+    '--',
+    String(appPath)
+  ];
+}
+
+export function isSafeLaunchTargetPath(
+  targetPath,
+  {
+    platform = process.platform,
+    kind = 'exe',
+    realpathSyncImpl = fs.realpathSync,
+    statSyncImpl = fs.statSync,
+    getuidImpl = typeof process.getuid === 'function' ? () => process.getuid() : null,
+    tmpDir = os.tmpdir()
+  } = {}
+) {
+  if (typeof targetPath !== 'string') return null;
+  const trimmed = targetPath.trim();
+  if (!trimmed || trimmed !== targetPath || UNSAFE_TARGET_PATH_RE.test(trimmed)) return null;
+  if (trimmed.split(/[\\/]+/).includes('..')) return null;
+
+  const isAbs = platform === 'win32' ? /^[a-zA-Z]:[\\/]/.test(trimmed) : trimmed.startsWith('/');
+  if (!isAbs) return null;
+
+  let realPath;
+  try {
+    realPath = realpathSyncImpl(trimmed);
+  } catch {
+    return null;
+  }
+  if (!realPath || UNSAFE_TARGET_PATH_RE.test(realPath)) return null;
+
+  const norm = realPath.replace(/\\/g, '/');
+  const normLower = norm.toLowerCase();
+  let normTmp = '';
+  try {
+    normTmp = realpathSyncImpl(tmpDir).replace(/\\/g, '/').replace(/\/+$/, '');
+  } catch {
+    normTmp = String(tmpDir || '').replace(/\\/g, '/').replace(/\/+$/, '');
+  }
+
+  if (platform === 'win32') {
+    if (normTmp && normLower.startsWith(`${normTmp.toLowerCase()}/`)) return null;
+    if (/\/temp\//i.test(normLower)) return null;
+  } else {
+    for (const badPrefix of ['/tmp/', '/private/tmp/', '/var/tmp/', '/private/var/tmp/', '/dev/shm/']) {
+      if (norm === badPrefix.slice(0, -1) || norm.startsWith(badPrefix)) return null;
+    }
+    if (normTmp && (norm === normTmp || norm.startsWith(`${normTmp}/`))) return null;
+  }
+
+  let st;
+  try {
+    st = statSyncImpl(realPath);
+  } catch {
+    return null;
+  }
+  if (!st) return null;
+
+  if (platform !== 'win32' && typeof getuidImpl === 'function') {
+    const uid = getuidImpl();
+    if (Number.isInteger(st.uid) && st.uid !== 0 && st.uid !== uid) {
+      return null;
+    }
+  }
+
+  if (platform === 'darwin' && kind === 'app') {
+    if (!st.isDirectory()) return null;
+    if (!/\/Antigravity(?:\s-\sInsiders)?\.app$/.test(norm)) return null;
+    const binName = /Insiders\.app$/.test(norm) ? 'Antigravity - Insiders' : 'Antigravity';
+    const innerBin = path.posix.join(norm, 'Contents', 'MacOS', binName);
+    try {
+      const binReal = realpathSyncImpl(innerBin);
+      const binSt = statSyncImpl(binReal);
+      if (!binSt || !binSt.isFile()) return null;
+      if (typeof getuidImpl === 'function') {
+        const uid = getuidImpl();
+        if (Number.isInteger(binSt.uid) && binSt.uid !== 0 && binSt.uid !== uid) return null;
+      }
+    } catch {
+      return null;
+    }
+    return realPath;
+  }
+
+  if (!st.isFile()) return null;
+  const baseName = path.basename(norm);
+  if (platform === 'win32') {
+    if (!/^antigravity(?:\s-\sinsiders)?\.exe$/i.test(baseName)) return null;
+  } else if (platform === 'linux') {
+    if (!/^antigravity(?:-insiders)?$/i.test(baseName)) return null;
+  } else if (platform === 'darwin') {
+    if (!/^antigravity(?:\s-\sinsiders)?$/i.test(baseName)) return null;
+  }
+
+  return realPath;
+}
+
+export function readCdpRelaunchGuard({ guardPath = null, customHome = undefined } = {}) {
+  const target = guardPath || getCdpRelaunchGuardPath(customHome);
+  const st = fs.lstatSync(target, { throwIfNoEntry: false });
+  if (!st) return {};
+  if (st.isSymbolicLink() || !st.isFile()) {
+    throw new Error(`Refusing unsafe CDP relaunch guard file: ${target}`);
+  }
+  try {
+    const parsed = JSON.parse(stripUtf8Bom(fs.readFileSync(target, 'utf8')));
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+export function writeCdpRelaunchGuard(data, { guardPath = null, customHome = undefined } = {}) {
+  const target = guardPath || getCdpRelaunchGuardPath(customHome);
+  const dir = path.dirname(target);
+  const dirSt = fs.lstatSync(dir, { throwIfNoEntry: false });
+  if (dirSt && (dirSt.isSymbolicLink() || !dirSt.isDirectory())) {
+    throw new Error(`Refusing unsafe CDP relaunch guard directory: ${dir}`);
+  }
+  if (!dirSt) {
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  }
+  const existing = fs.lstatSync(target, { throwIfNoEntry: false });
+  if (existing && (existing.isSymbolicLink() || !existing.isFile())) {
+    throw new Error(`Refusing symlink or non-file at CDP relaunch guard path: ${target}`);
+  }
+
+  const tmpPath = `${target}.tmp.${process.pid}.${Date.now()}.${Math.random().toString(16).slice(2, 8)}`;
+  const payload = JSON.stringify(data, null, 2) + '\n';
+  fs.writeFileSync(tmpPath, payload, { encoding: 'utf8', mode: 0o600, flag: 'wx' });
+  try {
+    const checkBeforeRename = fs.lstatSync(target, { throwIfNoEntry: false });
+    if (checkBeforeRename && (checkBeforeRename.isSymbolicLink() || !checkBeforeRename.isFile())) {
+      throw new Error(`Refusing symlink at CDP relaunch guard path: ${target}`);
+    }
+    fs.renameSync(tmpPath, target);
+  } catch (err) {
+    try {
+      if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+    } catch {}
+    throw err;
+  }
+  return target;
+}
 
 export function readHostVersionAndProcesses(channel = 'auto') {
   const home = os.homedir();
@@ -57,7 +227,7 @@ export function readHostVersionAndProcesses(channel = 'auto') {
         : path.join(home, 'Applications', 'Antigravity (Codex Theme).app');
     launcherInstalled = fs.existsSync(path.join(launcherApp, 'Contents', 'MacOS', 'launcher'));
 
-    const ps = spawnSync('ps', ['-axo', 'pid=,etime=,command='], { encoding: 'utf8', timeout: 2500 });
+    const ps = spawnSync('ps', buildPosixPsArgs(), { encoding: 'utf8', timeout: 2500 });
     if (ps.status === 0 && ps.stdout) {
       for (const line of String(ps.stdout).split(/\r?\n/)) {
         const m = line.trim().match(/^(\d+)\s+(\S+)\s+(.+)$/);
@@ -70,14 +240,16 @@ export function readHostVersionAndProcesses(channel = 'auto') {
           /^(\S.*?\/Antigravity(?:\s-\sInsiders)?\.app)\/Contents\/MacOS\/(Antigravity(?:\s-\sInsiders)?)(?:\s|$)/
         );
         if (!appMatch) continue;
+        const safeAppPath = isSafeLaunchTargetPath(appMatch[1], { platform: 'darwin', kind: 'app' });
+        if (!safeAppPath) continue;
         const ch = /Insiders/i.test(appMatch[2]) ? 'insiders' : 'stable';
         if ((ch === 'stable' && !allowStable) || (ch === 'insiders' && !allowInsiders)) continue;
         runningProcesses.push({
           pid,
           channel: ch,
           elapsedSec: parsePosixEtimeSeconds(etimeRaw),
-          appPath: appMatch[1],
-          exePath: `${appMatch[1]}/Contents/MacOS/${appMatch[2]}`,
+          appPath: safeAppPath,
+          exePath: `${safeAppPath}/Contents/MacOS/${appMatch[2]}`,
           hasCdpFlag: /--remote-debugging-port(?:=|\s|$)/.test(cmd),
           hasUpdatedFlag: /--updated(?:\s|$)/.test(cmd)
         });
@@ -162,7 +334,7 @@ export function readHostVersionAndProcesses(channel = 'auto') {
         } catch {}
       }
     }
-    const ps = spawnSync('ps', ['-axo', 'pid=,etime=,command='], { encoding: 'utf8', timeout: 2500 });
+    const ps = spawnSync('ps', buildPosixPsArgs(), { encoding: 'utf8', timeout: 2500 });
     if (ps.status === 0 && ps.stdout) {
       for (const line of String(ps.stdout).split(/\r?\n/)) {
         const m = line.trim().match(/^(\d+)\s+(\S+)\s+(.+)$/);
@@ -173,14 +345,16 @@ export function readHostVersionAndProcesses(channel = 'auto') {
         if (!pid || NON_HOST_CMD_RE.test(cmd) || /daemon\.mjs|install\.mjs/i.test(cmd)) continue;
         const binMatch = cmd.match(/^(\/\S*\/antigravity(?:-insiders)?)(?:\s|$)/i);
         if (!binMatch) continue;
-        const ch = /insiders/i.test(binMatch[1]) ? 'insiders' : 'stable';
+        const safeExePath = isSafeLaunchTargetPath(binMatch[1], { platform: 'linux', kind: 'exe' });
+        if (!safeExePath) continue;
+        const ch = /insiders/i.test(safeExePath) ? 'insiders' : 'stable';
         if ((ch === 'stable' && !allowStable) || (ch === 'insiders' && !allowInsiders)) continue;
         runningProcesses.push({
           pid,
           channel: ch,
           elapsedSec: parsePosixEtimeSeconds(etimeRaw),
           appPath: '',
-          exePath: binMatch[1],
+          exePath: safeExePath,
           hasCdpFlag: /--remote-debugging-port(?:=|\s|$)/.test(cmd),
           hasUpdatedFlag: /--updated(?:\s|$)/.test(cmd)
         });
@@ -539,23 +713,17 @@ export async function relaunchAntigravityWithCdp({
   const home = os.homedir();
 
   try {
-    const prevGuard = fs.existsSync(CDP_RELAUNCH_GUARD_FILE)
-      ? JSON.parse(stripUtf8Bom(fs.readFileSync(CDP_RELAUNCH_GUARD_FILE, 'utf8')))
-      : {};
+    const guardPath = getCdpRelaunchGuardPath();
+    const prevGuard = readCdpRelaunchGuard({ guardPath });
     const prevHandled = Array.isArray(prevGuard.handledPids) ? prevGuard.handledPids : [];
-    fs.writeFileSync(
-      CDP_RELAUNCH_GUARD_FILE,
-      JSON.stringify(
-        {
-          lastRelaunchAtMs: Date.now(),
-          lastChannel: channel,
-          reason: 'manual-cli-relaunch',
-          handledPids: Array.from(new Set([...prevHandled.slice(-15), ...procsToStop.map((p) => p.pid)]))
-        },
-        null,
-        2
-      ) + '\n',
-      'utf8'
+    writeCdpRelaunchGuard(
+      {
+        lastRelaunchAtMs: Date.now(),
+        lastChannel: channel,
+        reason: 'manual-cli-relaunch',
+        handledPids: Array.from(new Set([...prevHandled.slice(-15), ...procsToStop.map((p) => p.pid)]))
+      },
+      { guardPath }
     );
   } catch {}
 
@@ -585,17 +753,22 @@ export async function relaunchAntigravityWithCdp({
       const exePath = cands.find((p) => fs.existsSync(p)) || '';
       launchTarget = { channel: channel === 'insiders' ? 'insiders' : 'stable', appPath: '', exePath };
     } else {
-      const exePath = ['/usr/bin/antigravity', '/usr/local/bin/antigravity', '/opt/Antigravity/antigravity'].find((p) =>
-        fs.existsSync(p)
-      );
-      launchTarget = { channel: 'stable', appPath: '', exePath: exePath || 'antigravity' };
+      const cands =
+        channel === 'insiders'
+          ? ['/usr/bin/antigravity-insiders', '/usr/local/bin/antigravity-insiders', '/opt/Antigravity - Insiders/antigravity-insiders']
+          : ['/usr/bin/antigravity', '/usr/local/bin/antigravity', '/opt/Antigravity/antigravity', '/usr/share/antigravity/antigravity'];
+      const exePath = cands.find((p) => fs.existsSync(p)) || '';
+      launchTarget = { channel: channel === 'insiders' ? 'insiders' : 'stable', appPath: '', exePath };
     }
   }
 
   for (const p of procsToStop) {
     if (process.platform === 'darwin' && p.appPath) {
-      spawnSync('osascript', ['-e', `tell application "${p.appPath}" to quit`], { stdio: 'ignore', timeout: 3000 });
-      for (let i = 0; i < 25 && isPidAlive(p.pid); i++) sleepSync(100);
+      const safeQuitApp = isSafeLaunchTargetPath(p.appPath, { platform: 'darwin', kind: 'app' });
+      if (safeQuitApp) {
+        spawnSync('osascript', buildMacQuitOsascriptArgs(safeQuitApp), { stdio: 'ignore', timeout: 3000 });
+        for (let i = 0; i < 25 && isPidAlive(p.pid); i++) sleepSync(100);
+      }
     } else if (process.platform === 'win32') {
       const stopPs = `$gp = Get-Process -Id ${p.pid} -ErrorAction SilentlyContinue; if ($gp) { [void]$gp.CloseMainWindow(); if (-not $gp.WaitForExit(1800)) { Stop-Process -Id ${p.pid} -Force -ErrorAction SilentlyContinue } }`;
       spawnSync('powershell', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', stopPs], {
@@ -622,16 +795,31 @@ export async function relaunchAntigravityWithCdp({
   sleepSync(250);
 
   if (process.platform === 'darwin' && launchTarget.appPath) {
-    spawnSync('/usr/bin/open', ['-a', launchTarget.appPath, '--args', '--remote-debugging-port=0'], {
+    const safeLaunchApp = isSafeLaunchTargetPath(launchTarget.appPath, { platform: 'darwin', kind: 'app' });
+    if (!safeLaunchApp) {
+      return {
+        exitCode: 1,
+        payload: { ok: false, reason: 'unsafe_or_missing_launch_target' }
+      };
+    }
+    spawnSync('/usr/bin/open', ['-a', safeLaunchApp, '--args', '--remote-debugging-port=0'], {
       stdio: 'ignore',
       timeout: 5000
     });
   } else if (launchTarget.exePath) {
-    const child = spawn(launchTarget.exePath, ['--remote-debugging-port=0'], {
+    const safeLaunchExe = isSafeLaunchTargetPath(launchTarget.exePath, { platform: process.platform, kind: 'exe' });
+    if (!safeLaunchExe) {
+      return {
+        exitCode: 1,
+        payload: { ok: false, reason: 'unsafe_or_missing_launch_target' }
+      };
+    }
+    const child = spawn(safeLaunchExe, ['--remote-debugging-port=0'], {
       detached: true,
       stdio: 'ignore',
       windowsHide: false
     });
+    child.on('error', () => {});
     child.unref();
   } else {
     return {
