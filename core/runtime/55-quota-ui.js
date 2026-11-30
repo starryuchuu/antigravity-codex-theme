@@ -257,6 +257,9 @@
       genericNonGeminiIdx >= 0
         ? genericNonGeminiIdx
         : groups.findIndex((g) => !/gemini/i.test(g.displayName || ''));
+    if (/\b(?:claude|gpt)\b/i.test(rawLabel)) {
+      return nonGeminiIdx >= 0 ? nonGeminiIdx : 0;
+    }
     if (/gemini|orchestrator/i.test(rawLabel)) {
       return geminiIdx >= 0 ? geminiIdx : 0;
     }
@@ -353,9 +356,21 @@
     let s = typeof cleanModelLabel === 'function' ? cleanModelLabel(modelLabel) : String(modelLabel || '').trim();
     if (!s) return '';
     s = s.replace(/\.\s+[\s\S]*$/, '').replace(/[。，,]\s*[\s\S]*$/, '').trim();
+    let isOrchestrator = false;
+    if (/^orchestrator\b/i.test(s)) {
+      const rest = s.replace(/^orchestrator\b/i, '').trim();
+      if (rest) {
+        isOrchestrator = true;
+        const parenOnly = rest.match(/^[（(]\s*([^）)]+?)\s*[）)]$/);
+        s = parenOnly ? parenOnly[1].trim() : rest;
+      }
+    }
     s = s.replace(/\s*[（(][^）)]*[）)]\s*$/g, '').trim();
     s = s.replace(/^(?:claude|gemini|gpt)\s+/i, '').trim();
     s = stripQuotaEffortSuffix(s) || s;
+    if (isOrchestrator && s) {
+      s = 'Orch·' + s;
+    }
     return s.length > 18 ? s.slice(0, 17) + '…' : s;
   }
 
@@ -720,6 +735,8 @@
       function buildActiveHeaderHtml(group, modelLabel, isZh) {
         const entries = windowEntries(group);
         const minPct = entries.reduce((m, e) => Math.min(m, e.b.pct), 100);
+        const modelFull =
+          typeof cleanModelLabel === 'function' ? cleanModelLabel(modelLabel) : String(modelLabel || '').trim();
         const modelShort = formatQuotaModelShort(modelLabel);
         return (
           '<div class="ag-quota-hd" data-level="' +
@@ -732,7 +749,13 @@
           '<span class="ag-quota-badge">' +
           (isZh ? '当前' : 'Active') +
           '</span>' +
-          (modelShort ? '<span class="ag-quota-hd-model">' + escHtml(modelShort) + '</span>' : '') +
+          (modelShort
+            ? '<span class="ag-quota-hd-model"' +
+              (modelFull ? ' title="' + escHtml(modelFull) + '"' : '') +
+              '>' +
+              escHtml(modelShort) +
+              '</span>'
+            : '') +
           '</div>'
         );
       }

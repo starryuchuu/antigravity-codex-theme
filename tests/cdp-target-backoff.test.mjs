@@ -681,3 +681,197 @@ test('createCdpManager enables Target.setDiscoverTargets on host pages and attac
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('createCdpManager ignores foreign apps on fallbackPort (9222) and still triggers M2 auto-relaunch (Issue #21)', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-cdp-fallback-21-'));
+  const missingPortFile = path.join(tmpDir, 'DevToolsActivePort');
+  let targetList = [];
+  let listFetchCount = 0;
+
+  const server = http.createServer((req, res) => {
+    if (req.url === '/json/list' || req.url === '/json') {
+      listFetchCount += 1;
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(targetList));
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const fallbackPort = server.address().port;
+
+  let mockIsAntigravityHost = false;
+  let hostProbeCount = 0;
+  const OrigWebSocket = globalThis.WebSocket;
+  class MockWebSocket extends EventTarget {
+    static OPEN = 1;
+    static CLOSED = 3;
+    constructor(url) {
+      super();
+      this.url = url;
+      this.readyState = MockWebSocket.OPEN;
+      queueMicrotask(() => this.dispatchEvent(new Event('open')));
+    }
+    send(raw) {
+      const msg = JSON.parse(String(raw));
+      const reply = (payload) => {
+        queueMicrotask(() => {
+          if (this.readyState !== MockWebSocket.OPEN) return;
+          this.dispatchEvent(new MessageEvent('message', { data: JSON.stringify(payload) }));
+        });
+      };
+      if (msg.method === 'Runtime.evaluate') {
+        const expr = String(msg.params?.expression || '');
+        if (expr.includes('__APP_CONFIG__')) {
+          hostProbeCount += 1;
+          reply({ id: msg.id, result: { result: { value: mockIsAntigravityHost } } });
+          return;
+        }
+        reply({ id: msg.id, result: { result: { value: 'light' } } });
+        return;
+      }
+      reply({ id: msg.id, result: {} });
+    }
+    close() {
+      if (this.readyState === MockWebSocket.CLOSED) return;
+      this.readyState = MockWebSocket.CLOSED;
+      this.dispatchEvent(new Event('close'));
+    }
+  }
+  globalThis.WebSocket = MockWebSocket;
+
+  const relaunchCalls = [];
+  const mockRelaunchCtrl = {
+    maybeAutoRelaunchColdStartWithoutCdp(args) {
+      relaunchCalls.push({
+        reachableChannels: Array.from(args.reachableChannels || [])
+      });
+      return false;
+    },
+    markCdpAttached() {}
+  };
+
+  let manager = null;
+  try {
+    const activeConfig = {
+      enabled: true,
+      channel: 'stable',
+      allowedOrigins: [
+        'http://127.0.0.1',
+        'https://127.0.0.1',
+        'http://localhost',
+        'https://localhost',
+        'vscode-file://',
+        'plugin://swarm--'
+      ],
+      modules: { metrics: false, promptSuggestions: false, sshRemote: false, cdpAutoRelaunch: true },
+      endpoints: [
+        {
+          channel: 'stable',
+          channelInstalled: true,
+          portFile: missingPortFile,
+          fallbackPort,
+          conversationsDir: tmpDir,
+          lsLogFile: path.join(tmpDir, 'ls.log')
+        }
+      ]
+    };
+    const bundleCtrl = {
+      rebuildBundleIfNeeded: () => false,
+      getState: () => ({
+        activeConfig,
+        cachedInjectScript: 'void 0;',
+        cachedPatchVersion: '1.4.4-test'
+      })
+    };
+
+    manager = createCdpManager({
+      bundleCtrl,
+      metricsReader: null,
+      cdpRelaunchCtrl: mockRelaunchCtrl,
+      hasSqlite: () => false,
+      runOnce: false
+    });
+
+    // Case 1: Chrome/Chromium occupies fallbackPort with external https:// page (0 allowed-origin pages)
+    targetList = [
+      {
+        id: 'CHROME_TAB_1',
+        type: 'page',
+        title: 'Example Domain',
+        url: 'https://example.com/',
+        webSocketDebuggerUrl: `ws://127.0.0.1:${fallbackPort}/devtools/page/CHROME_TAB_1`
+      }
+    ];
+    await manager.sync();
+    assert.equal(hostProbeCount, 0, 'External https:// page should be filtered out before WS probe');
+    assert.equal(relaunchCalls.length, 1, 'Must invoke auto-relaunch when fallbackPort is occupied by Chrome');
+    assert.deepEqual(relaunchCalls[0].reachableChannels, [], 'Unconfirmed fallbackPort must NOT populate reachableChannels');
+
+    // Immediate second sync must respect fallbackPort backoff instead of hammering foreign 9222
+    const fetchesAfterChrome = listFetchCount;
+    await manager.sync();
+    assert.equal(listFetchCount, fetchesAfterChrome, 'Foreign fallbackPort must be backed off for 10s');
+    manager.closeAll();
+
+    // Case 2: Another Electron app occupies fallbackPort with http://127.0.0.1 page (rejected as non-host by attachTarget)
+    relaunchCalls.length = 0;
+    hostProbeCount = 0;
+    mockIsAntigravityHost = false;
+    targetList = [
+      {
+        id: 'FOREIGN_ELECTRON_1',
+        type: 'page',
+        title: 'Other Local Electron App',
+        url: 'http://127.0.0.1:4173/',
+        webSocketDebuggerUrl: `ws://127.0.0.1:${fallbackPort}/devtools/page/FOREIGN_ELECTRON_1`
+      }
+    ];
+    manager = createCdpManager({
+      bundleCtrl,
+      metricsReader: null,
+      cdpRelaunchCtrl: mockRelaunchCtrl,
+      hasSqlite: () => false,
+      runOnce: false
+    });
+    await manager.sync();
+    assert.equal(hostProbeCount, 1, 'Foreign localhost Electron target must actually be WS-probed and rejected');
+    assert.equal(
+      relaunchCalls.length,
+      1,
+      'Must trigger auto-relaunch on the very first sync tick when foreign localhost Electron target is rejected as non-host'
+    );
+    assert.deepEqual(relaunchCalls[0].reachableChannels, []);
+    manager.closeAll();
+
+    // Case 3: Genuine Antigravity host on fallbackPort confirms host -> attaches and skips auto-relaunch
+    relaunchCalls.length = 0;
+    hostProbeCount = 0;
+    mockIsAntigravityHost = true;
+    targetList = [
+      {
+        id: 'REAL_AG_1',
+        type: 'page',
+        title: 'Antigravity',
+        url: `https://127.0.0.1:${fallbackPort}/c/test`,
+        webSocketDebuggerUrl: `ws://127.0.0.1:${fallbackPort}/devtools/page/REAL_AG_1`
+      }
+    ];
+    manager = createCdpManager({
+      bundleCtrl,
+      metricsReader: null,
+      cdpRelaunchCtrl: mockRelaunchCtrl,
+      hasSqlite: () => false,
+      runOnce: false
+    });
+    await manager.sync();
+    assert.equal(hostProbeCount, 1, 'Genuine Antigravity target on fallbackPort must be probed and confirmed');
+    assert.equal(relaunchCalls.length, 0, 'Confirmed Antigravity host on fallbackPort must NOT trigger auto-relaunch');
+  } finally {
+    if (manager) manager.closeAll();
+    globalThis.WebSocket = OrigWebSocket;
+    server.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

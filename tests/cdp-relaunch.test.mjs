@@ -4,6 +4,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import {
@@ -12,7 +13,7 @@ import {
   stripUtf8Bom
 } from '../core/shared.mjs';
 import { evaluateColdStartDecision, isActiveWalForProcess } from '../core/daemon/cdp-relaunch.mjs';
-import { resolveCdpStatus } from '../core/installer/env.mjs';
+import { resolveCdpStatus, inspectLiveWindow } from '../core/installer/env.mjs';
 
 test('parsePosixEtimeSeconds parses SS, MM:SS, HH:MM:SS, and D-HH:MM:SS accurately', () => {
   assert.equal(parsePosixEtimeSeconds('09'), 9);
@@ -216,4 +217,121 @@ test('resolveCdpStatus distinguishes ready, missing_opt_in_flag, stale_port_file
     }),
     'app_not_running'
   );
+});
+
+test('inspectLiveWindow rejects foreign apps occupying fallbackPort and falls through to real Antigravity port (Issue #21)', async () => {
+  let foreignTargets = [];
+  let realAgTargets = [];
+
+  const foreignServer = http.createServer((req, res) => {
+    if (req.url === '/json/list' || req.url === '/json') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(foreignTargets));
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  const agServer = http.createServer((req, res) => {
+    if (req.url === '/json/list' || req.url === '/json') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(realAgTargets));
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  await new Promise((r) => foreignServer.listen(0, '127.0.0.1', r));
+  await new Promise((r) => agServer.listen(0, '127.0.0.1', r));
+  const foreignPort = foreignServer.address().port;
+  const agPort = agServer.address().port;
+
+  const OrigWebSocket = globalThis.WebSocket;
+  class MockInspectWs extends EventTarget {
+    constructor(url) {
+      super();
+      this.url = url;
+      queueMicrotask(() => this.dispatchEvent(new Event('open')));
+    }
+    send(raw) {
+      const msg = JSON.parse(String(raw));
+      const isRealAg = String(this.url).includes('REAL_AG_TARGET');
+      queueMicrotask(() => {
+        this.dispatchEvent(
+          new MessageEvent('message', {
+            data: JSON.stringify({
+              id: msg.id,
+              result: {
+                result: {
+                  value: isRealAg
+                    ? { __isHost: true, hasStyle: true, version: '1.4.4-test' }
+                    : { __isHost: false, hasStyle: false, version: null }
+                }
+              }
+            })
+          })
+        );
+      });
+    }
+    close() {}
+  }
+  globalThis.WebSocket = MockInspectWs;
+
+  const missingFile = path.join(os.tmpdir(), `ag-missing-port-${Date.now()}`);
+  try {
+    // Case 1: Chrome on fallbackPort with 0 allowed-origin pages -> reachable MUST be false
+    foreignTargets = [
+      {
+        id: 'CHROME_1',
+        type: 'page',
+        title: 'GitHub',
+        url: 'https://github.com/',
+        webSocketDebuggerUrl: `ws://127.0.0.1:${foreignPort}/devtools/page/CHROME_1`
+      }
+    ];
+    const resChrome = await inspectLiveWindow(missingFile, foreignPort);
+    assert.equal(resChrome.reachable, false);
+    assert.equal(resChrome.fallbackPortOccupied, true);
+    assert.deepEqual(resChrome.occupiedPorts, [foreignPort]);
+
+    // Case 2: Foreign local Electron app on fallbackPort (__isHost: false) -> reachable MUST be false
+    foreignTargets = [
+      {
+        id: 'OTHER_ELECTRON',
+        type: 'page',
+        title: 'Other App',
+        url: 'http://127.0.0.1:3000/',
+        webSocketDebuggerUrl: `ws://127.0.0.1:${foreignPort}/devtools/page/OTHER_ELECTRON`
+      }
+    ];
+    const resForeign = await inspectLiveWindow(missingFile, foreignPort);
+    assert.equal(resForeign.reachable, false);
+    assert.equal(resForeign.fallbackPortOccupied, true);
+
+    // Case 3: Stable fallbackPort occupied by foreign app while Insiders fallbackPort has genuine Antigravity -> continues and finds real host!
+    realAgTargets = [
+      {
+        id: 'REAL_AG_TARGET',
+        type: 'page',
+        title: 'Antigravity - Insiders',
+        url: `https://127.0.0.1:${agPort}/c/live`,
+        webSocketDebuggerUrl: `ws://127.0.0.1:${agPort}/devtools/page/REAL_AG_TARGET`
+      }
+    ];
+    const resMulti = await inspectLiveWindow({
+      portFile: missingFile,
+      channels: {
+        stable: { appExists: true, portFile: missingFile, fallbackPort: foreignPort },
+        insiders: { appExists: true, portFile: missingFile, fallbackPort: agPort }
+      }
+    });
+    assert.equal(resMulti.reachable, true);
+    assert.equal(resMulti.port, agPort);
+    assert.equal(resMulti.targetId, 'REAL_AG_TARGET');
+  } finally {
+    globalThis.WebSocket = OrigWebSocket;
+    foreignServer.close();
+    agServer.close();
+  }
 });

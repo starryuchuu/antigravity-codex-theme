@@ -291,6 +291,8 @@ test('matchActiveQuotaGroupIndex matches Claude Opus, Gemini 3.8 Flash, effort-s
   // Fallbacks for unknown models
   assert.equal(h.matchActiveQuotaGroupIndex(groups, 'Gemini 9 Ultra'), 0);
   assert.equal(h.matchActiveQuotaGroupIndex(groups, 'Orchestrator Future'), 0);
+  assert.equal(h.matchActiveQuotaGroupIndex(groups, 'Orchestrator Claude Haiku 5.5 Medium'), 1);
+  assert.equal(h.matchActiveQuotaGroupIndex(groups, 'Orchestrator Gemini 4 Carbon Medium'), 0);
   assert.equal(h.matchActiveQuotaGroupIndex(groups, 'Unknown ThirdParty X'), 1);
 });
 
@@ -350,6 +352,11 @@ test('classifyQuotaLevel, computeQuotaSegments, computeQuotaDotLevels, and norma
     h.formatQuotaModelShort('Gemini 4 Neon Extra High, Model cannot be changed while the agent is running'),
     '4 Neon'
   );
+  assert.equal(h.formatQuotaModelShort('Orchestrator Claude Opus 5.5 Medium'), 'Orch·Opus 5.5');
+  assert.equal(h.formatQuotaModelShort('Orchestrator Gemini 4 Carbon Medium'), 'Orch·4 Carbon');
+  assert.equal(h.formatQuotaModelShort('Orchestrator Gemini 4 Neon Extra High'), 'Orch·4 Neon');
+  assert.equal(h.formatQuotaModelShort('Orchestrator (Neon)'), 'Orch·Neon');
+  assert.equal(h.formatQuotaModelShort('Orchestrator'), 'Orchestrator');
   const baseNow = new Date(2026, 10, 26, 8, 0, 0).getTime(); // Thu Nov 26 2026 08:00 local
   assert.equal(h.formatQuotaCountdownLabel({ resetMs: baseNow + 283 * 60000, remainingFraction: 0.9 }, true, baseNow), '4:43 后重置');
   assert.equal(h.formatQuotaCountdownLabel({ resetMs: baseNow + 4 * 86400000, remainingFraction: 0.5 }, true, baseNow), '周一 08:00 重置');
