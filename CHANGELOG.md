@@ -1,7 +1,7 @@
 # 修复说明（P0 / P1 安全与稳定性加固）
 
 分支：`fix/p0-p1-security-stability`  
-基线版本：`v1.4.4`（`68d2fa7`）
+基线版本：`v1.4.5`（已同步上游 `315b39e`）
 
 本次变更针对 `antigravity-codex-theme` 的 Daemon 后端、Installer/CLI/系统服务、以及注入式 Runtime 进行了全面代码审查与 **P0（Critical + 核心安全 High）+ P1（稳定性、原子替换与卸载完整度）** 加固，并新增 **20 项回归测试**。
 
@@ -57,6 +57,10 @@
   - `install.mjs` & `core/daemon/updater.mjs`：采用先停旧 Daemon + 临时目录 staging + `fs.renameSync` 原子目录切换（异常自动回滚 `core.old`），复制逻辑统一使用 `lstatSync` 拒绝软链；非原地安装不再改写源码仓库的 `manifest.json`。
   - `core/installer/manifest.mjs`：`verifyCoreIntegrity()` 改为严格只读（内存计算 LF 哈希，不再覆写磁盘文件），增加 `coreDir` 路径穿越与软链包含校验及安全的 JSON/schema 校验。
   - `install.mjs`：`runUninstall()` 用 `try/finally` 确保 `user/config.json` 必定恢复，为 `daemon --once` 增加 10s 超时并清理孤儿 wrapper 脚本。
+
+### 9. 同步上游 `v1.4.5` 与新增 `--manual` 纯手动免杀软安装模式
+- **安全适配**：将 `v1.4.5` 新增的 `__agRequestActivityPreviews` CDP 绑定统一纳入 `canUsePrivilegedBindings()` 权限门控，并重建包含 `topLevel` SHA-256 的 `v1.4.5` 清单。
+- **`--manual` 模式**：`install.mjs install --manual`（及 `update --manual`）支持纯手动免杀软安装——仅原子同步 `core/`、文档与配置并关闭 `cdpAutoRelaunch`，自动清理既有开机自启（注册表 / 计划任务 / `.vbs` / LaunchAgent / systemd）、wrapper 脚本与快捷方式补丁，不启动后台常驻进程（仅执行一次 `daemon --once` 即时刷新）。
 
 ---
 

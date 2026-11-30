@@ -3,7 +3,7 @@
  * antigravity-codex-theme · Cross-Platform Installer, Relaunch, Doctor, Verify & Rollback CLI
  *
  * Subcommands:
- *   node install.mjs install      [--channel auto|stable|insiders] [--preset codex-pure-white|codex-dark] [--only <features>] [--without <features>] [--minimal] [--with-launcher] [--target-dir <dir>] [--sync-user]
+ *   node install.mjs install      [--channel auto|stable|insiders] [--preset codex-pure-white|codex-dark] [--only <features>] [--without <features>] [--minimal] [--with-launcher] [--manual] [--target-dir <dir>] [--sync-user]
  *   node install.mjs relaunch     [--channel auto|stable|insiders] [--force] [--target-dir <dir>]
  *   node install.mjs doctor       [--channel auto|stable|insiders] [--target-dir <dir>]
  *   node install.mjs verify       [--safe-mode] [--channel auto|stable|insiders] [--target-dir <dir>]
@@ -212,21 +212,34 @@ async function runDoctor() {
   }
 }
 
-async function runInstall() {
-  const cliChannel = getArg('--channel', null);
+export async function runInstall(options = {}) {
+  const cliChannel = options.channel !== undefined ? options.channel : getArg('--channel', null);
   const channel = cliChannel || 'auto';
-  const presetArg = getArg('--preset', null);
-  const onlyArg = getArg('--only', getArg('--features', null));
-  const withoutArg = getArg('--without', getArg('--skip', null));
-  const minimalMode = hasFlag('--minimal');
-  const withLauncher = hasFlag('--with-launcher');
-  const syncUser = hasFlag('--sync-user');
+  const presetArg = options.preset !== undefined ? options.preset : getArg('--preset', null);
+  const onlyArg = options.only !== undefined ? options.only : getArg('--only', getArg('--features', null));
+  const withoutArg = options.without !== undefined ? options.without : getArg('--without', getArg('--skip', null));
+  const minimalMode = Boolean(options.minimal ?? hasFlag('--minimal'));
+  const withLauncher = Boolean(options.withLauncher ?? hasFlag('--with-launcher'));
+  const manualMode = Boolean(options.manual ?? hasFlag('--manual'));
+  const syncUser = Boolean(options.syncUser ?? hasFlag('--sync-user'));
   const defaultTarget = path.join(os.homedir(), '.gemini', 'antigravity', SERVICE_IDS.installDirName);
-  const targetDir = path.resolve(getArg('--target-dir', defaultTarget));
+  const targetDir = path.resolve(options.targetDir || getArg('--target-dir', defaultTarget));
+  const scriptsDir = options.scriptsDir || path.join(os.homedir(), '.gemini', 'antigravity', 'scripts');
+
+  const detectEnvironmentImpl = options.detectEnvironmentImpl || detectEnvironment;
+  const inspectLiveWindowImpl = options.inspectLiveWindowImpl || inspectLiveWindow;
+  const ensureArgvRemoteDebuggingImpl = options.ensureArgvRemoteDebuggingImpl || ensureArgvRemoteDebugging;
+  const ensureCdpLaunchersImpl = options.ensureCdpLaunchersImpl || ensureCdpLaunchers;
+  const removeCdpLaunchersImpl = options.removeCdpLaunchersImpl || removeCdpLaunchers;
+  const registerSystemServiceImpl = options.registerSystemServiceImpl || registerSystemService;
+  const uninstallSystemServiceImpl = options.uninstallSystemServiceImpl || uninstallSystemService;
+  const stopActiveSystemServiceImpl = options.stopActiveSystemServiceImpl || stopActiveSystemService;
+  const stopRunningDaemonProcessesImpl = options.stopRunningDaemonProcessesImpl || stopRunningDaemonProcesses;
+  const spawnSyncImpl = options.spawnSyncImpl || spawnSync;
 
   const featureSel = parseFeatureSelection({ onlyArg, withoutArg });
 
-  const env = await detectEnvironment(channel);
+  const env = await detectEnvironmentImpl(channel);
   if (!env.nodeMinOk) {
     console.error(`[ERROR] Node.js >= 22.13.0 is required (current: ${env.nodeVer}).`);
     process.exit(1);
@@ -288,8 +301,8 @@ async function runInstall() {
 
     // Stop running daemon processes before swapping targetCore to prevent partial reads or file locks
     if (!fromManagedService) {
-      stopActiveSystemService();
-      stopRunningDaemonProcesses();
+      stopActiveSystemServiceImpl();
+      stopRunningDaemonProcessesImpl();
     }
 
     const excludedRelPaths = minimalMode && featureSel.explicit ? getExcludedCoreRelPaths(featureSel.selected) : [];
@@ -384,7 +397,9 @@ async function runInstall() {
   if (featureSel.explicit) {
     Object.assign(currentCfg.modules, featureSel.modulesPatch);
   }
-  if (typeof currentCfg.modules.cdpAutoRelaunch !== 'boolean') {
+  if (manualMode) {
+    currentCfg.modules.cdpAutoRelaunch = false;
+  } else if (typeof currentCfg.modules.cdpAutoRelaunch !== 'boolean') {
     currentCfg.modules.cdpAutoRelaunch = true;
   }
   // Automatically disable modules whose optional files were omitted by sparse checkout or --minimal
@@ -427,58 +442,86 @@ async function runInstall() {
 
   fs.writeFileSync(userConfigPath, JSON.stringify(currentCfg, null, 2) + '\n', 'utf8');
 
-  const argvStatus = ensureArgvRemoteDebugging(currentCfg.channel);
-  const launcherInfo = ensureCdpLaunchers(currentCfg.channel, { withLauncher });
-
-  const scriptsDir = path.join(os.homedir(), '.gemini', 'antigravity', 'scripts');
-  fs.mkdirSync(scriptsDir, { recursive: true });
-  const wrapperDaemon = path.join(scriptsDir, SERVICE_IDS.wrapperFileName);
   const realDaemon = path.join(targetCore, 'daemon.mjs');
-  const realDaemonUrl = pathToFileURL(realDaemon).href;
-  fs.writeFileSync(
-    wrapperDaemon,
-    `#!/usr/bin/env node\n// Auto-generated wrapper -> ${realDaemon}\nconst mod = await import(${JSON.stringify(realDaemonUrl)});\nif (typeof mod.startDaemon === 'function' && !globalThis.__ag_daemon_started) {\n  await mod.startDaemon();\n}\n`,
-    { encoding: 'utf8', mode: 0o755 }
-  );
+  const wrapperDaemon = path.join(scriptsDir, SERVICE_IDS.wrapperFileName);
+  let argvStatus = [];
+  let launcherInfo;
+  let serviceInfo;
 
-  const serviceInfo = registerSystemService(targetDir, wrapperDaemon);
-
-  if (!serviceInfo?.restartedInPlace) {
-    spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', realDaemon, '--once'], {
-      stdio: 'inherit'
+  if (manualMode) {
+    uninstallSystemServiceImpl(targetDir);
+    const cleanedLaunchers = removeCdpLaunchersImpl();
+    try {
+      const st = fs.lstatSync(wrapperDaemon, { throwIfNoEntry: false });
+      if (st && (st.isFile() || st.isSymbolicLink())) {
+        fs.unlinkSync(wrapperDaemon);
+      }
+    } catch {}
+    launcherInfo = {
+      platform: process.platform,
+      mode: 'manual',
+      cleaned: cleanedLaunchers
+    };
+    serviceInfo = {
+      platform: process.platform,
+      manualMode: true,
+      autostartMethod: 'none',
+      serviceFile: null,
+      runningNow: false
+    };
+    spawnSyncImpl(process.execPath, ['--disable-warning=ExperimentalWarning', realDaemon, '--once'], {
+      stdio: 'inherit',
+      timeout: 10000
     });
+  } else {
+    argvStatus = ensureArgvRemoteDebuggingImpl(currentCfg.channel);
+    launcherInfo = ensureCdpLaunchersImpl(currentCfg.channel, { withLauncher });
+
+    fs.mkdirSync(scriptsDir, { recursive: true });
+    const realDaemonUrl = pathToFileURL(realDaemon).href;
+    fs.writeFileSync(
+      wrapperDaemon,
+      `#!/usr/bin/env node\n// Auto-generated wrapper -> ${realDaemon}\nconst mod = await import(${JSON.stringify(realDaemonUrl)});\nif (typeof mod.startDaemon === 'function' && !globalThis.__ag_daemon_started) {\n  await mod.startDaemon();\n}\n`,
+      { encoding: 'utf8', mode: 0o755 }
+    );
+
+    serviceInfo = registerSystemServiceImpl(targetDir, wrapperDaemon);
+
+    if (!serviceInfo?.restartedInPlace) {
+      spawnSyncImpl(process.execPath, ['--disable-warning=ExperimentalWarning', realDaemon, '--once'], {
+        stdio: 'inherit',
+        timeout: 10000
+      });
+    }
   }
 
-  const postEnv = await detectEnvironment(currentCfg.channel);
-  const live = await inspectLiveWindow(postEnv);
+  const postEnv = await detectEnvironmentImpl(currentCfg.channel);
+  const live = await inspectLiveWindowImpl(postEnv);
   const cdpStatus = live.reachable ? 'ready' : postEnv.cdpStatus;
   const remediation =
     !live.reachable && cdpStatus === 'missing_opt_in_flag'
       ? `node ${JSON.stringify(path.join(targetDir, 'install.mjs'))} relaunch`
       : null;
 
-  console.log(
-    '\n[Install Complete]',
-    JSON.stringify(
-      {
-        ok: true,
-        targetDir,
-        appVersion: postEnv.appVersion,
-        cdpStatus,
-        launcherMode: resolveLauncherMode(postEnv),
-        launcherInfo,
-        remediation,
-        userSynced: syncUser,
-        backupCreated,
-        argvStatus,
-        serviceInfo,
-        config: currentCfg,
-        liveWindow: live
-      },
-      null,
-      2
-    )
-  );
+  const summary = {
+    ok: true,
+    manualMode,
+    targetDir,
+    appVersion: postEnv.appVersion,
+    cdpStatus,
+    launcherMode: manualMode ? 'manual' : resolveLauncherMode(postEnv),
+    launcherInfo,
+    remediation,
+    userSynced: syncUser,
+    backupCreated,
+    argvStatus,
+    serviceInfo,
+    config: currentCfg,
+    liveWindow: live
+  };
+
+  console.log('\n[Install Complete]', JSON.stringify(summary, null, 2));
+  return summary;
 }
 
 async function runRelaunch() {
@@ -697,9 +740,11 @@ async function runUpdate() {
       );
       process.exit(1);
     }
+    const installArgs = ['--disable-warning=ExperimentalWarning', installScript, 'install', '--target-dir', targetDir];
+    if (hasFlag('--manual')) installArgs.push('--manual');
     const installRes = spawnSync(
       process.execPath,
-      ['--disable-warning=ExperimentalWarning', installScript, 'install', '--target-dir', targetDir],
+      installArgs,
       { stdio: 'inherit' }
     );
     if (installRes.error || installRes.status !== 0) {
@@ -768,8 +813,8 @@ async function main() {
     }
     default:
       console.log(`antigravity-codex-theme CLI Usage:
-  node install.mjs install        [--channel auto|stable|insiders] [--preset codex-pure-white|codex-dark] [--only theme,i18n,metrics,fixes,suggest] [--without <list>] [--minimal] [--with-launcher] [--sync-user]
-  node install.mjs update         [--check] [--ref <branch|tag>]
+  node install.mjs install        [--channel auto|stable|insiders] [--preset codex-pure-white|codex-dark] [--only theme,i18n,metrics,fixes,suggest] [--without <list>] [--minimal] [--with-launcher] [--manual] [--sync-user]
+  node install.mjs update         [--check] [--ref <branch|tag>] [--manual]
   node install.mjs relaunch       [--channel auto|stable|insiders] [--force]
   node install.mjs doctor         [--channel auto|stable|insiders]
   node install.mjs verify         [--safe-mode] [--channel auto|stable|insiders]

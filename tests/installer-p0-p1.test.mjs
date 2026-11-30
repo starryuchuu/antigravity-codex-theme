@@ -30,7 +30,7 @@ import {
   getServicePidCandidateDirs,
   stopRunningDaemonProcesses
 } from '../core/installer/service.mjs';
-import { isSamePath, atomicReplaceDir, runUninstall } from '../install.mjs';
+import { isSamePath, atomicReplaceDir, runInstall, runUninstall } from '../install.mjs';
 import { getCdpRelaunchGuardPath, getDaemonLogPaths } from '../core/shared.mjs';
 
 function makeTempDir(prefix) {
@@ -481,5 +481,103 @@ test('H3 + H1 + H5 regressions: stopRunningDaemonProcesses scans private run dir
     assert.match(cdpLaunchSrc, /child\.on\('error',\s*\(\)\s*=>\s*\{\}\)/);
   } finally {
     fs.rmSync(tmpHome, { recursive: true, force: true });
+  }
+});
+
+test('install --manual installs core without autostart, vbs, wrapper, or shortcut patching and cleans up prior services', async () => {
+  const tmp = makeTempDir('ag-manual-install-');
+  try {
+    const targetDir = path.join(tmp, 'codex-theme');
+    const scriptsDir = path.join(tmp, 'scripts');
+    fs.mkdirSync(path.join(targetDir, 'user'), { recursive: true });
+    fs.mkdirSync(scriptsDir, { recursive: true });
+
+    // Pre-existing user files (custom manual-restore.mjs + user config) and orphan daemon wrapper
+    const customRestorePath = path.join(targetDir, 'manual-restore.mjs');
+    fs.writeFileSync(customRestorePath, '// user manual restore helper\n', 'utf8');
+    fs.writeFileSync(
+      path.join(targetDir, 'user', 'config.json'),
+      JSON.stringify({ enabled: true, preset: 'codex-dark', modules: { cdpAutoRelaunch: true, theme: true } }, null, 2),
+      'utf8'
+    );
+    const orphanWrapper = path.join(scriptsDir, SERVICE_IDS.wrapperFileName);
+    fs.writeFileSync(orphanWrapper, '// old wrapper\n', 'utf8');
+
+    const calls = {
+      argvPatched: 0,
+      launchersPatched: 0,
+      serviceRegistered: 0,
+      serviceUninstalled: 0,
+      launchersRemoved: 0,
+      stoppedActive: 0,
+      stoppedRunning: 0,
+      daemonOnceArgs: []
+    };
+
+    const res = await runInstall({
+      manual: true,
+      targetDir,
+      scriptsDir,
+      detectEnvironmentImpl: async () => ({
+        nodeMinOk: true,
+        nodeVer: process.version,
+        appVersion: '2.36.0.0',
+        cdpStatus: 'ready',
+        launcherInstalled: false
+      }),
+      inspectLiveWindowImpl: async () => ({ reachable: true, port: 65381 }),
+      ensureArgvRemoteDebuggingImpl: () => {
+        calls.argvPatched += 1;
+        return [];
+      },
+      ensureCdpLaunchersImpl: () => {
+        calls.launchersPatched += 1;
+        return {};
+      },
+      registerSystemServiceImpl: () => {
+        calls.serviceRegistered += 1;
+        return {};
+      },
+      uninstallSystemServiceImpl: (dir) => {
+        assert.equal(dir, targetDir);
+        calls.serviceUninstalled += 1;
+      },
+      removeCdpLaunchersImpl: () => {
+        calls.launchersRemoved += 1;
+        return [];
+      },
+      stopActiveSystemServiceImpl: () => {
+        calls.stoppedActive += 1;
+      },
+      stopRunningDaemonProcessesImpl: () => {
+        calls.stoppedRunning += 1;
+      },
+      spawnSyncImpl: (_exec, argv) => {
+        calls.daemonOnceArgs.push(argv);
+        return { status: 0 };
+      }
+    });
+
+    assert.equal(res.ok, true);
+    assert.equal(res.manualMode, true);
+    assert.equal(res.launcherMode, 'manual');
+    assert.equal(res.serviceInfo.autostartMethod, 'none');
+    assert.equal(res.serviceInfo.runningNow, false);
+    assert.equal(calls.argvPatched, 0, '--manual must not touch argv.json');
+    assert.equal(calls.launchersPatched, 0, '--manual must not patch shortcuts or launchers');
+    assert.equal(calls.serviceRegistered, 0, '--manual must not register registry/task/vbs autostart');
+    assert.equal(calls.serviceUninstalled, 1, '--manual must clean up any existing autostart service');
+    assert.equal(calls.launchersRemoved, 1, '--manual must clean up any patched shortcuts');
+    assert.equal(calls.daemonOnceArgs.length, 1);
+    assert.ok(calls.daemonOnceArgs[0].includes('--once'), '--manual must only invoke daemon with --once');
+    assert.equal(fs.existsSync(orphanWrapper), false, '--manual must remove existing daemon wrapper script');
+    assert.equal(fs.existsSync(customRestorePath), true, '--manual must preserve user manual-restore.mjs');
+    assert.equal(fs.existsSync(path.join(targetDir, 'core', 'daemon.mjs')), true, '--manual must install core/');
+
+    const writtenCfg = JSON.parse(fs.readFileSync(path.join(targetDir, 'user', 'config.json'), 'utf8'));
+    assert.equal(writtenCfg.preset, 'codex-dark', 'existing user preset must be preserved');
+    assert.equal(writtenCfg.modules.cdpAutoRelaunch, false, '--manual must keep cdpAutoRelaunch disabled');
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
   }
 });

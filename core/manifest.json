@@ -163,8 +163,8 @@
   },
   "topLevel": {
     "install.mjs": {
-      "sha256": "e3d063ac7a671e5b9e1b7b1bb022fb31012ed9de3e6982e0742e764bd40c738f",
-      "bytes": 28202
+      "sha256": "674544de23383b42c5a08b0d5807908ed320107916ea578333951525b848001c",
+      "bytes": 30637
     },
     "package.json": {
       "sha256": "3ba3dacc19ba4f791723267aa580ea115686bef9464bc871456bc8045fe2dc89",
