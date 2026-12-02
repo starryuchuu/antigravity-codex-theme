@@ -538,6 +538,7 @@ export function createCdpManager({
   promptSuggester = null,
   activityPreviewReader = null,
   cdpRelaunchCtrl: customRelaunchCtrl = null,
+  usageAnalyticsReader = null,
   hasSqlite,
   runOnce = false,
   safeMode = false,
@@ -1001,6 +1002,7 @@ export function createCdpManager({
               await send('Runtime.addBinding', { name: '__agSyncHostThemeMode' });
               await send('Runtime.addBinding', { name: '__agRequestPromptSuggestion' });
               await send('Runtime.addBinding', { name: '__agRequestActivityPreviews' });
+              await send('Runtime.addBinding', { name: '__agRequestUsageAnalytics' });
               await send('Runtime.addBinding', { name: '__agGetSettingsState' });
               await send('Runtime.addBinding', { name: '__agUpdateSettings' });
               await send('Runtime.addBinding', { name: '__agOpenExternalUrl' });
@@ -1179,6 +1181,43 @@ export function createCdpManager({
                   out = { ok: false, previews: {}, error: err?.message || String(err || 'preview read failed') };
                 }
                 await replyActivityPreviews(out);
+              })();
+              return;
+            }
+            if (msg.method === 'Runtime.bindingCalled' && msg.params?.name === '__agRequestUsageAnalytics') {
+              if (!canUsePrivilegedBindings() || ws.readyState !== WebSocket.OPEN) return;
+              let req;
+              try {
+                req = JSON.parse(msg.params.payload);
+              } catch {
+                return;
+              }
+              if (typeof req?.reqId !== 'string' || !req.reqId) return;
+              const reqId = req.reqId;
+              const replyUsageAnalytics = async (outObj) => {
+                if (ws.readyState !== WebSocket.OPEN) return;
+                const args = [reqId, outObj].map((value) =>
+                  JSON.stringify(value).replace(/\u2028/g, '\\u2028').replace(/\u2029/g, '\\u2029')
+                );
+                try {
+                  await send('Runtime.evaluate', {
+                    expression: `if (typeof window.__ag_on_usage_analytics === 'function') { window.__ag_on_usage_analytics(${args.join(', ')}); }`,
+                    returnByValue: false
+                  });
+                } catch {}
+              };
+              const { activeConfig } = bundleCtrl.getState();
+              if (!usageAnalyticsReader || !activeConfig.enabled || !activeConfig.modules?.usageAnalytics) {
+                void replyUsageAnalytics({ ok: false, sqliteAvailable: Boolean(usageAnalyticsReader), error: 'disabled' });
+                return;
+              }
+              void (async () => {
+                try {
+                  const out = await usageAnalyticsReader.getUsageAnalytics(endpoint.conversationsDir, req);
+                  await replyUsageAnalytics(out);
+                } catch (err) {
+                  await replyUsageAnalytics({ ok: false, error: err?.message || 'Usage scan failed' });
+                }
               })();
               return;
             }

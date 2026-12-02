@@ -66,6 +66,14 @@
   --ag-q-tc: var(--ag-q-crit);
   --ag-q-sc: var(--ag-q-crit);
 }
+:is(#ag-quota, .ag-quota-tt) [data-level="disabled"] {
+  --ag-q-c: var(--ag-q-mut);
+  --ag-q-tc: var(--ag-q-mut);
+  --ag-q-sc: var(--ag-q-mut);
+}
+:is(#ag-quota, .ag-quota-tt) [data-disabled="true"] {
+  opacity: 0.48;
+}
 
 /* ---------- shared atoms ---------- */
 .ag-quota-wl {

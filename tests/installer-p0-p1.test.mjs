@@ -367,9 +367,12 @@ test('P1: runUninstall always restores user/config.json in finally, enforces tim
   try {
     const targetDir = path.join(tmp, 'codex-theme');
     const scriptsDir = path.join(tmp, 'scripts');
+    const cacheDir = path.join(tmp, 'cache');
     fs.mkdirSync(path.join(targetDir, 'core'), { recursive: true });
     fs.mkdirSync(path.join(targetDir, 'user'), { recursive: true });
     fs.mkdirSync(scriptsDir, { recursive: true });
+    fs.mkdirSync(cacheDir, { recursive: true });
+    fs.writeFileSync(path.join(cacheDir, 'usage-analytics.json'), '{}', 'utf8');
 
     fs.writeFileSync(path.join(targetDir, 'core', 'daemon.mjs'), '// stub daemon\n', 'utf8');
     const wrapperPath = path.join(scriptsDir, SERVICE_IDS.wrapperFileName);
@@ -385,6 +388,7 @@ test('P1: runUninstall always restores user/config.json in finally, enforces tim
     await runUninstall({
       targetDir,
       scriptsDir,
+      cacheDir,
       uninstallSystemServiceImpl: () => {},
       removeCdpLaunchersImpl: () => {},
       spawnSyncImpl: (_bin, _args, opts) => {
@@ -398,6 +402,7 @@ test('P1: runUninstall always restores user/config.json in finally, enforces tim
     assert.equal(observedTimeout, 10000);
     assert.equal(fs.readFileSync(configPath, 'utf8'), origConfig, 'original config.json must be restored even if daemon throws');
     assert.equal(fs.existsSync(wrapperPath), false, 'orphan wrapper script must be removed on uninstall');
+    assert.equal(fs.existsSync(cacheDir), false, 'analytics cache directory must be removed on uninstall');
 
     // Case 2: corrupt user/config.json -> must not crash, runs teardown, and restores exact original bytes
     const corruptRaw = '{ "enabled": true, broken }';
@@ -406,6 +411,7 @@ test('P1: runUninstall always restores user/config.json in finally, enforces tim
     await runUninstall({
       targetDir,
       scriptsDir,
+      cacheDir,
       uninstallSystemServiceImpl: () => {},
       removeCdpLaunchersImpl: () => {},
       spawnSyncImpl: () => {
@@ -422,6 +428,7 @@ test('P1: runUninstall always restores user/config.json in finally, enforces tim
     await runUninstall({
       targetDir,
       scriptsDir,
+      cacheDir,
       uninstallSystemServiceImpl: () => {},
       removeCdpLaunchersImpl: () => {},
       spawnSyncImpl: () => {

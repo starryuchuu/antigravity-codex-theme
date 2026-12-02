@@ -219,7 +219,7 @@ class FakeElement {
   }
 }
 
-test('parseQuotaSummary parses string/BigInt resetTime.seconds, skips disabled/non-fraction buckets, and supports >2 pools', () => {
+test('parseQuotaSummary parses string/BigInt resetTime.seconds, retains disabled buckets with metadata, skips non-fraction buckets, and supports >2 pools', () => {
   const h = loadQuotaHelpers();
   const groups = h.parseQuotaSummary(SAMPLE_QUOTA_RESPONSE);
   assert.equal(groups.length, 2);
@@ -237,7 +237,7 @@ test('parseQuotaSummary parses string/BigInt resetTime.seconds, skips disabled/n
   assert.equal(groups[1].fiveHour.pct, 90);
   assert.equal(groups[1].weekly.pct, 51);
 
-  // Edge cases: BigInt seconds, disabled bucket, unknown remaining case, and 3rd pool
+  // Edge cases: BigInt seconds, disabled bucket (e.g. 5h paused when weekly=0%), unknown remaining case, and 3rd pool
   const extended = h.parseQuotaSummary({
     response: {
       groups: [
@@ -247,17 +247,12 @@ test('parseQuotaSummary parses string/BigInt resetTime.seconds, skips disabled/n
           description: 'Models within this group: Exp Alpha 1.0',
           buckets: [
             {
-              bucketId: 'custom-5h-id',
+              bucketId: 'custom-5h-disabled',
               window: '5h',
-              remaining: { case: 'remainingFraction', value: 0.42 },
+              remaining: { case: 'remainingFraction', value: 0.243 },
               resetTime: { seconds: 1795639999n, nanos: 500000000 },
-              disabled: false
-            },
-            {
-              bucketId: 'custom-weekly-disabled',
-              window: 'weekly',
-              remaining: { case: 'remainingFraction', value: 0.5 },
-              disabled: true
+              disabled: true,
+              description: 'You have hit your weekly limit, the 5-hour limit does not currently apply.'
             },
             {
               bucketId: 'custom-weekly-unknown',
@@ -272,9 +267,11 @@ test('parseQuotaSummary parses string/BigInt resetTime.seconds, skips disabled/n
   });
   assert.equal(extended.length, 3, 'Should support more than 2 pools dynamically');
   assert.equal(extended[2].shortLabel, 'Experimental');
-  assert.equal(extended[2].fiveHour.pct, 42);
+  assert.equal(extended[2].fiveHour.pct, 24);
   assert.equal(extended[2].fiveHour.resetMs, 1795639999500);
-  assert.equal(extended[2].weekly, null, 'Disabled and non-remainingFraction buckets must be omitted');
+  assert.equal(extended[2].fiveHour.disabled, true, 'Disabled buckets must be retained with disabled=true');
+  assert.match(extended[2].fiveHour.disabledReason, /weekly limit/i);
+  assert.equal(extended[2].weekly, null, 'Non-remainingFraction buckets must still be omitted');
 });
 
 test('matchActiveQuotaGroupIndex matches Claude Opus, Gemini 3.8 Flash, effort-suffixed labels, and unknown fallbacks', () => {
@@ -378,6 +375,19 @@ test('classifyQuotaLevel, computeQuotaSegments, computeQuotaDotLevels, and norma
     ),
     false,
     'Full (100%) bucket with past resetMs must NOT be treated as expired'
+  );
+  assert.equal(
+    h.hasExpiredQuotaBucket(
+      [
+        {
+          fiveHour: { remainingFraction: 0.24, resetMs: baseNow - 1000, disabled: true },
+          weekly: { remainingFraction: 0, resetMs: baseNow + 3600000 }
+        }
+      ],
+      baseNow
+    ),
+    false,
+    'Disabled bucket with past resetMs must NOT trigger forced refresh'
   );
   assert.equal(
     h.hasExpiredQuotaBucket(
@@ -1322,6 +1332,105 @@ test('Quota-C: formatQuotaCountdownLabel respects compact for <24h and 35-quota.
     !quotaEl.innerHTML.includes('后重置'),
     'Compact and rows styles must not emit verbose 后重置 text'
   );
+
+  for (const fn of sandbox.__ag_cleanup_fns) fn();
+});
+
+test('mountQuotaUi renders paused disabled 5h bucket dimmed alongside exhausted 0% weekly gauge', async () => {
+  const parts = ['00-head.js', '30-antigravity-probe.js', '55-quota-ui.js', '90-tail.js'];
+  const code = parts.map((p) => fs.readFileSync(path.join(RUNTIME_DIR, p), 'utf8')).join('\n');
+  const baseNow = new Date(2026, 11, 1, 10, 0, 0).getTime();
+  const FixedDate = class extends Date {
+    constructor(...args) { super(...(args.length ? args : [baseNow])); }
+    static now() { return baseNow; }
+  };
+
+  const head = new FakeElement('HEAD');
+  const body = new FakeElement('BODY');
+  body._isRoot = true;
+  const sidebar = new FakeElement('DIV');
+  const settingsBtn = new FakeElement('BUTTON', { 'data-testid': 'settings-button', textContent: '系统设置' });
+  sidebar.appendChild(settingsBtn);
+  body.appendChild(sidebar);
+
+  const inputBox = new FakeElement('DIV', { id: 'antigravity.agentSidePanelInputBox' });
+  const modelBtn = new FakeElement('BUTTON', { textContent: 'Claude Opus 5.5 Medium' });
+  inputBox.appendChild(modelBtn);
+  body.appendChild(inputBox);
+
+  const cloudCodeService = {
+    async retrieveUserQuotaSummary() {
+      return {
+        response: {
+          groups: [
+            {
+              displayName: 'Claude and GPT models',
+              description: 'Models within this group: Claude Opus 5.5, Claude Sonnet 5.5',
+              buckets: [
+                {
+                  bucketId: '3p-weekly',
+                  window: 'weekly',
+                  remaining: { case: 'remainingFraction', value: 0 },
+                  resetTime: { seconds: String(Math.floor((baseNow + 46 * 3600000) / 1000)) },
+                  disabled: false
+                },
+                {
+                  bucketId: '3p-5h',
+                  window: '5h',
+                  remaining: { case: 'remainingFraction', value: 0.243 },
+                  resetTime: { seconds: String(Math.floor((baseNow + 255 * 60000) / 1000)) },
+                  disabled: true,
+                  description: 'You have hit your weekly limit, the 5-hour limit does not currently apply.'
+                }
+              ]
+            }
+          ]
+        }
+      };
+    }
+  };
+  sidebar.__reactFiber$test = { memoizedProps: { value: { core: { cloudCodeService } } }, return: null };
+
+  const fakeDoc = {
+    head, body, hidden: false, documentElement: new FakeElement('HTML'),
+    getElementById: (id) => head.querySelector('#' + id) || body.querySelector('#' + id),
+    createElement: (tag) => new FakeElement(tag),
+    getElementsByTagName: (t) => (t === 'head' ? [head] : []),
+    querySelector: (sel) => body.querySelector(sel),
+    querySelectorAll: (sel) => body.querySelectorAll(sel),
+    addEventListener() {}, removeEventListener() {}
+  };
+  const sandbox = {
+    Date: FixedDate,
+    __AG_BOOT_PAYLOAD__: {
+      version: '1.4.5-test', platform: 'darwin', enabled: true, cssText: '', customCss: '', themeVars: {}, i18nDict: {},
+      quotaStyle: 'gauge',
+      quotaOtherStyle: 'hidden',
+      modules: { theme: false, i18n: true, metrics: false, quota: false, quotaSidebar: true, promptSuggestions: false, deadlockHealer: false, zoomShortcuts: false },
+      selectors: {}, userConfig: { quotaStyle: 'gauge', quotaOtherStyle: 'hidden', modules: { i18n: true, quota: false, quotaSidebar: true } }, customJs: ''
+    },
+    location: { pathname: '/', href: 'http://127.0.0.1/', search: '' },
+    navigator: { platform: 'MacIntel', onLine: true },
+    history: { pushState() {}, replaceState() {} },
+    innerWidth: 1280, innerHeight: 900, document: fakeDoc,
+    addEventListener() {}, removeEventListener() {},
+    setInterval: () => 1, clearInterval() {}, setTimeout: (fn) => { fn(); return 1; }, clearTimeout() {},
+    requestAnimationFrame: () => 1,
+    MutationObserver: class { observe() {} disconnect() {} },
+    console
+  };
+  sandbox.window = sandbox;
+  sandbox.top = sandbox;
+  vm.createContext(sandbox);
+  vm.runInContext(`const __AG_BOOT_PAYLOAD__ = globalThis.__AG_BOOT_PAYLOAD__;\n${code}`, sandbox);
+  await new Promise((r) => setImmediate(r));
+
+  const quotaEl = fakeDoc.getElementById('ag-quota');
+  assert.ok(quotaEl, '#ag-quota must mount');
+  assert.match(quotaEl.innerHTML, /data-level="disabled" data-disabled="true"/, 'Disabled 5h gauge must render dimmed');
+  assert.match(quotaEl.innerHTML, />24%<\/b>[\s\S]*?>5h<\/span>/, 'Disabled 5h bucket percentage and label must still appear');
+  assert.match(quotaEl.innerHTML, /data-level="crit"[^>]*>[\s\S]*?>0%<\/b>[\s\S]*?>7d<\/span>/, 'Exhausted weekly gauge must remain crit');
+  assert.match(quotaEl.innerHTML, /class="ag-quota-hd" data-level="crit"/, 'Header dot must reflect active exhausted 7d bucket');
 
   for (const fn of sandbox.__ag_cleanup_fns) fn();
 });

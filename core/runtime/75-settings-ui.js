@@ -409,19 +409,36 @@
             refreshedBadge: '已刷新',
             githubLabel: 'GitHub',
             feedbackLabel: '反馈',
-            subtitlePrefix: '管理主题配色、中文界面、会话统计与可选增强模块，修改实时同步至 ',
+            subtitlePrefix: '按需组合外观、额度分析、实时状态栏与效率增强，各模块互不绑定，修改实时同步至 ',
             subtitleSuffix: '。',
-            secCore: '核心模块',
+            secAppearance: '外观与语言',
+            secAppearanceHint: '可单独开启',
+            secQuotaAnalytics: '额度与用量分析',
+            secQuotaAnalyticsHint: '独立运行，无需开启状态栏',
+            secLiveTelemetry: '实时状态栏与统计',
+            secLiveTelemetryHintOn: '对话底部状态栏与扩展',
+            secLiveTelemetryHintOff: '开启后可配置密度、面板额度与 SSH',
+            secWorkflow: '效率增强',
+            secWorkflowHint: '默认关闭，按需开启',
             modTheme: 'Codex 昼夜主题',
             modThemeDesc: '浅色纯白与中性炭灰深色配色，随 IDE 外观自动切换',
             modI18n: '中文界面汉化',
             modI18nDesc: '内置 2,000+ 界面与原生右键菜单词条，原地更新不影响交互，关闭即恢复英文',
+            modFonts: '自定义字体',
+            modFontsDesc: '独立于主题，按全局或分区指定 UI、对话正文与代码等宽字体',
+            fontsDefaultSummary: '默认字体',
+            fontsExpandBtn: '配置',
+            fontsCollapseBtn: '收起',
             modMetrics: '实时会话状态与用量统计',
             modMetricsDesc: '底部四态状态指示、一/二级明细面板与每轮对话尾部统计',
             modQuota: '模型额度（状态栏面板）',
             modQuotaDesc: '在会话统计面板底部显示当前模型池的 5h / 7d 剩余额度',
             quotaSidebarLbl: '模型额度（侧边栏）',
-            quotaSidebarDesc: '在「系统设置」上方常驻显示当前与其他模型池额度；侧栏折叠时自动隐藏',
+            quotaSidebarDescWithAnalytics: '在「系统设置」上方常驻显示额度，单击直接打开用量与分析；侧栏折叠时自动隐藏',
+            quotaSidebarDescSolo: '在「系统设置」上方常驻显示当前与其他模型池额度，单击刷新；侧栏折叠时自动隐藏',
+            modAnalytics: '用量与分析',
+            modAnalyticsDesc: '在设置页查看双池配额、趋势图、活跃热力图与逐次请求日志',
+            openAnalyticsBtn: '打开 ↗',
             modActivityView: '侧栏活动视图（Activity View）',
             modActivityViewDesc: '在顶部栏增加活动视图按钮与 ⌥⌘U / Ctrl+Alt+U 快捷键，支持优先/日期分组、两行最新回复预览与筛选',
             quotaStyleLbl: '当前模型池',
@@ -440,8 +457,6 @@
             qStyleGauge: '仪表',
             qStyleDots: '点阵',
             qStyleCompact: '紧凑',
-            secOptional: '可选增强',
-            secOptionalHint: '默认关闭，按需开启',
             modSuggest: '输入框下一句预测',
             modSuggestDescPre: '回复结束后预测下一句指令，按 ',
             modSuggestDescMid: ' 或 ',
@@ -463,16 +478,14 @@
             addHostBtn: '+ 添加主机',
             addHostPlaceholder: '如 node032',
             addHostOk: '添加',
-            secTelemetry: '状态栏偏好',
             layoutLbl: '底部状态栏密度',
-            layoutDesc: '紧凑模式展示速度、上下文与缓存；详细模式补充 TTFT 与本步输出，均按宽度动态嵌入工具栏或换至底部行',
+            layoutDesc: '紧凑模式展示速度、上下文与缓存；详细模式补充 TTFT 与本步输出',
             layoutCompact: '紧凑',
             layoutDetailed: '详细',
             cacheLbl: '缓存命中率口径',
             cacheDesc: '选择状态栏展示整个会话的累计命中率，或最近单步命中率',
             cacheSession: '会话累计',
             cacheStep: '单步',
-            secFonts: '字体设置',
             fontsResetBtn: '恢复默认',
             fontsModeLbl: '自定义字体范围',
             fontsModeDesc: '按全局或分别指定 UI 界面、对话信息与代码字体',
@@ -486,7 +499,7 @@
             fontChatDesc: 'AI 回复正文、用户气泡与输入框',
             fontCodeLbl: '代码与等宽字体',
             fontCodeDesc: '代码块、行内代码、代码审查、编辑器与等宽数值',
-            fontCodexDefault: '跟随 Codex 主题',
+            fontCodexDefault: uiState.config.modules.theme !== false ? '跟随 Codex 主题' : '跟随 IDE 默认',
             secUpdate: '版本与更新',
             updTitle: '插件版本',
             updDescIdle: '从 GitHub 仓库检查新版本并直接更新，保留 user/ 个人配置',
@@ -520,19 +533,36 @@
           refreshedBadge: 'Refreshed',
           githubLabel: 'GitHub',
           feedbackLabel: 'Feedback',
-          subtitlePrefix: 'Manage theme colors, localization, live telemetry, and opt-in modules. Changes sync directly to ',
+          subtitlePrefix: 'Mix and match appearance, quota analytics, live telemetry, and workflow tools independently. Syncs live to ',
           subtitleSuffix: '.',
-          secCore: 'Core Modules',
+          secAppearance: 'Appearance & Language',
+          secAppearanceHint: 'Enable individually',
+          secQuotaAnalytics: 'Quota & Usage Analytics',
+          secQuotaAnalyticsHint: 'Standalone · No status bar needed',
+          secLiveTelemetry: 'Live Status & Telemetry',
+          secLiveTelemetryHintOn: 'Chat footer status bar & extensions',
+          secLiveTelemetryHintOff: 'Enable to configure layout, panel quota & SSH',
+          secWorkflow: 'Workflow & Productivity',
+          secWorkflowHint: 'Off by default · Opt-in',
           modTheme: 'Codex Light & Dark Theme',
           modThemeDesc: 'Pure white light and charcoal dark palettes that follow IDE appearance automatically',
           modI18n: 'Chinese UI Localization',
           modI18nDesc: '2,000+ built-in UI & native context menu entries applied in place; disable to restore English immediately',
+          modFonts: 'Custom Typography',
+          modFontsDesc: 'Independent of theme; override UI, chat messages, and monospace code fonts globally or per area',
+          fontsDefaultSummary: 'Default',
+          fontsExpandBtn: 'Configure',
+          fontsCollapseBtn: 'Done',
           modMetrics: 'Live Session Status & Telemetry',
           modMetricsDesc: 'Bottom 4-state status indicator, expandable L1/L2 panels, and per-turn footer stats',
           modQuota: 'Model Quota (Panel)',
           modQuotaDesc: 'Shows 5h / 7d remaining quota of the active pool at the bottom of the session stats panel',
           quotaSidebarLbl: 'Model Quota (Sidebar)',
-          quotaSidebarDesc: 'Pins a quota block above Settings showing active and other pools; hidden when the sidebar collapses',
+          quotaSidebarDescWithAnalytics: 'Pins a quota block above Settings; click to open Usage & Analytics directly; hidden when collapsed',
+          quotaSidebarDescSolo: 'Pins a quota block above Settings showing active and other pools; click to refresh; hidden when collapsed',
+          modAnalytics: 'Usage & Analytics',
+          modAnalyticsDesc: 'Inspect dual-pool quotas, usage trends, heatmaps, and per-request trace logs in Settings',
+          openAnalyticsBtn: 'Open ↗',
           modActivityView: 'Sidebar Activity View',
           modActivityViewDesc: 'Adds the Activity view toggle button and ⌥⌘U / Ctrl+Alt+U shortcut with Priority & daily grouping, 2-line previews, and filters',
           quotaStyleLbl: 'Active Pool',
@@ -551,8 +581,6 @@
           qStyleGauge: 'Gauge',
           qStyleDots: 'Dots',
           qStyleCompact: 'Compact',
-          secOptional: 'Optional Enhancements',
-          secOptionalHint: 'Off by default, opt-in',
           modSuggest: 'Prompt Suggestions',
           modSuggestDescPre: 'Predicts the next prompt after each turn; press ',
           modSuggestDescMid: ' or ',
@@ -574,16 +602,14 @@
           addHostBtn: '+ Add host',
           addHostPlaceholder: 'e.g. node032',
           addHostOk: 'Add',
-          secTelemetry: 'Status Bar Preferences',
           layoutLbl: 'Status Bar Density',
-          layoutDesc: 'Compact shows speed, context & cache; Detailed adds TTFT and step output. Both wrap dynamically based on width',
+          layoutDesc: 'Compact shows speed, context & cache; Detailed adds TTFT and step output',
           layoutCompact: 'Compact',
           layoutDetailed: 'Detailed',
           cacheLbl: 'Cache Hit Rate Scope',
           cacheDesc: 'Display cumulative session cache hit rate or last-step hit rate',
           cacheSession: 'Session',
           cacheStep: 'Step',
-          secFonts: 'Typography',
           fontsResetBtn: 'Reset defaults',
           fontsModeLbl: 'Custom Font Scope',
           fontsModeDesc: 'Apply one font globally or customize UI, Chat, and Code separately',
@@ -597,7 +623,7 @@
           fontChatDesc: 'Assistant replies, user bubbles, and composer',
           fontCodeLbl: 'Code & Monospace Font',
           fontCodeDesc: 'Code blocks, inline code, code review, editors, and monospace metrics',
-          fontCodexDefault: 'Follow Codex Theme',
+          fontCodexDefault: uiState.config.modules.theme !== false ? 'Follow Codex Theme' : 'IDE Default',
           secUpdate: 'Updates',
           updTitle: 'Plugin Version',
           updDescIdle: 'Check GitHub for updates and apply directly; user/ config is preserved',
@@ -1716,12 +1742,15 @@
 
         const cfg = uiState.config;
         const mods = cfg.modules || {};
+        const metricsOn = mods.metrics !== false;
         const quotaOn = mods.quota !== false;
+        const analyticsOn = Boolean(mods.usageAnalytics);
         const curQuotaStyle = ['segments', 'bar', 'rings', 'gauge', 'dots', 'compact'].includes(cfg.quotaStyle)
           ? cfg.quotaStyle
           : 'segments';
         const psOn = Boolean(mods.promptSuggestions);
         const sshOn = Boolean(mods.sshRemote);
+        const fontsOpen = Boolean(window.__ag_settings_fonts_open);
 
         const quotaStyleCardsHtml = [
           {
@@ -1989,65 +2018,153 @@
           '</p>' +
           '</div>' +
           '<div class="ag-s-sections">' +
-          // Group 1: Core Modules
+          // Group 1: Appearance & Language (Theme, i18n, Collapsible Typography)
+          (() => {
+            const f = normalizeLocalFonts(cfg.fonts);
+            const isSplit = f.mode === 'split';
+            const activeFontValues = isSplit
+              ? [f.ui, f.chat, f.code].filter(Boolean)
+              : [f.global].filter(Boolean);
+            const hasCustomFont = activeFontValues.length > 0 || (fontsOpen && Boolean(f.global || f.ui || f.chat || f.code));
+            const fontSummary = activeFontValues.length > 0
+              ? activeFontValues.join(' · ')
+              : s.fontsDefaultSummary;
+            const mkFontRow = (slot, lbl, desc) => {
+              const cur = f[slot] || '';
+              const display = cur || s.fontCodexDefault;
+              return (
+                '<div class="ag-s-subitem"><div class="ag-s-row-main">' +
+                '<div class="ag-s-row-info"><div class="ag-s-sub-label">' +
+                escHtml(lbl) +
+                '</div><div class="ag-s-sub-desc">' +
+                escHtml(desc) +
+                '</div></div>' +
+                '<button type="button" class="ag-s-pill-trigger ag-s-font-trigger" data-font-trigger="' +
+                slot +
+                '" aria-haspopup="menu" aria-expanded="false">' +
+                '<span class="ag-s-font-trigger-name">' +
+                escHtml(display) +
+                '</span>' +
+                '<svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" style="opacity:0.6;flex-shrink:0"><path d="M4 6l4 4 4-4"/></svg>' +
+                '</button>' +
+                '</div></div>'
+              );
+            };
+            return (
+              '<div>' +
+              '<div class="ag-s-section-head">' +
+              '<span class="ag-s-section-title">' +
+              escHtml(s.secAppearance) +
+              '</span>' +
+              '<span class="ag-s-section-hint">' +
+              escHtml(s.secAppearanceHint) +
+              '</span>' +
+              '</div>' +
+              '<div class="ag-s-card">' +
+              '<div class="ag-s-row"><div class="ag-s-row-main">' +
+              '<div class="ag-s-row-info"><label class="ag-s-row-label" for="ag-s-sw-theme">' +
+              escHtml(s.modTheme) +
+              '</label><div class="ag-s-row-desc">' +
+              escHtml(s.modThemeDesc) +
+              '</div></div>' +
+              '<input id="ag-s-sw-theme" type="checkbox" switch role="switch" class="ag-s-switch" data-bind-mod="theme" aria-label="' +
+              escHtml(s.modTheme) +
+              '" ' +
+              (mods.theme !== false ? 'checked' : '') +
+              ' />' +
+              '</div></div>' +
+              '<div class="ag-s-row"><div class="ag-s-row-main">' +
+              '<div class="ag-s-row-info"><label class="ag-s-row-label" for="ag-s-sw-i18n">' +
+              escHtml(s.modI18n) +
+              '</label><div class="ag-s-row-desc">' +
+              escHtml(s.modI18nDesc) +
+              '</div></div>' +
+              '<input id="ag-s-sw-i18n" type="checkbox" switch role="switch" class="ag-s-switch" data-bind-mod="i18n" aria-label="' +
+              escHtml(s.modI18n) +
+              '" ' +
+              (mods.i18n !== false ? 'checked' : '') +
+              ' />' +
+              '</div></div>' +
+              '<div class="ag-s-row"><div class="ag-s-row-main">' +
+              '<div class="ag-s-row-info">' +
+              '<div class="ag-s-row-label-wrap">' +
+              '<span class="ag-s-row-label" style="cursor:default">' +
+              escHtml(s.modFonts) +
+              '</span>' +
+              '<span class="ag-s-summary-pill" title="' +
+              escHtml(fontSummary) +
+              '">' +
+              escHtml(fontSummary) +
+              '</span>' +
+              '</div>' +
+              '<div class="ag-s-row-desc">' +
+              escHtml(s.modFontsDesc) +
+              '</div></div>' +
+              '<div class="ag-s-row-actions">' +
+              (hasCustomFont
+                ? '<button type="button" id="ag-s-fonts-reset" class="ag-s-link-btn">' +
+                  escHtml(s.fontsResetBtn) +
+                  '</button>'
+                : '') +
+              '<button type="button" id="ag-s-fonts-toggle" class="ag-s-inline-btn" aria-expanded="' +
+              (fontsOpen ? 'true' : 'false') +
+              '">' +
+              '<span>' +
+              escHtml(fontsOpen ? s.fontsCollapseBtn : s.fontsExpandBtn) +
+              '</span>' +
+              '<svg class="ag-s-chev" width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 6l4 4 4-4"/></svg>' +
+              '</button>' +
+              '</div></div>' +
+              '<div class="ag-s-sublist"' +
+              (fontsOpen ? '' : ' hidden') +
+              '><div class="ag-s-sublist-rail">' +
+              '<div class="ag-s-subitem"><div class="ag-s-row-main">' +
+              '<div class="ag-s-row-info"><div class="ag-s-sub-label">' +
+              escHtml(s.fontsModeLbl) +
+              '</div><div class="ag-s-sub-desc">' +
+              escHtml(s.fontsModeDesc) +
+              '</div></div>' +
+              '<div class="ag-s-seg" role="group" aria-label="' +
+              escHtml(s.fontsModeLbl) +
+              '">' +
+              '<button type="button" class="ag-s-seg-btn" data-font-mode="global" aria-pressed="' +
+              (!isSplit ? 'true' : 'false') +
+              '">' +
+              escHtml(s.fontsModeGlobal) +
+              '</button>' +
+              '<button type="button" class="ag-s-seg-btn" data-font-mode="split" aria-pressed="' +
+              (isSplit ? 'true' : 'false') +
+              '">' +
+              escHtml(s.fontsModeSplit) +
+              '</button>' +
+              '</div></div></div>' +
+              (isSplit
+                ? mkFontRow('ui', s.fontUiLbl, s.fontUiDesc) +
+                  mkFontRow('chat', s.fontChatLbl, s.fontChatDesc) +
+                  mkFontRow('code', s.fontCodeLbl, s.fontCodeDesc)
+                : mkFontRow('global', s.fontGlobalLbl, s.fontGlobalDesc)) +
+              '</div></div>' +
+              '</div>' +
+              '</div>' +
+              '</div>'
+            );
+          })() +
+          // Group 2: Quota & Usage Analytics (Standalone — works without Live Status Bar)
           '<div>' +
-          '<div class="ag-s-section-head"><span class="ag-s-section-title">' +
-          escHtml(s.secCore) +
-          '</span></div>' +
+          '<div class="ag-s-section-head">' +
+          '<span class="ag-s-section-title">' +
+          escHtml(s.secQuotaAnalytics) +
+          '</span>' +
+          '<span class="ag-s-section-hint">' +
+          escHtml(s.secQuotaAnalyticsHint) +
+          '</span>' +
+          '</div>' +
           '<div class="ag-s-card">' +
-          '<div class="ag-s-row"><div class="ag-s-row-main">' +
-          '<div class="ag-s-row-info"><label class="ag-s-row-label" for="ag-s-sw-theme">' +
-          escHtml(s.modTheme) +
-          '</label><div class="ag-s-row-desc">' +
-          escHtml(s.modThemeDesc) +
-          '</div></div>' +
-          '<input id="ag-s-sw-theme" type="checkbox" switch role="switch" class="ag-s-switch" data-bind-mod="theme" aria-label="' +
-          escHtml(s.modTheme) +
-          '" ' +
-          (mods.theme !== false ? 'checked' : '') +
-          ' />' +
-          '</div></div>' +
-          '<div class="ag-s-row"><div class="ag-s-row-main">' +
-          '<div class="ag-s-row-info"><label class="ag-s-row-label" for="ag-s-sw-i18n">' +
-          escHtml(s.modI18n) +
-          '</label><div class="ag-s-row-desc">' +
-          escHtml(s.modI18nDesc) +
-          '</div></div>' +
-          '<input id="ag-s-sw-i18n" type="checkbox" switch role="switch" class="ag-s-switch" data-bind-mod="i18n" aria-label="' +
-          escHtml(s.modI18n) +
-          '" ' +
-          (mods.i18n !== false ? 'checked' : '') +
-          ' />' +
-          '</div></div>' +
-          '<div class="ag-s-row"><div class="ag-s-row-main">' +
-          '<div class="ag-s-row-info"><label class="ag-s-row-label" for="ag-s-sw-metrics">' +
-          escHtml(s.modMetrics) +
-          '</label><div class="ag-s-row-desc">' +
-          escHtml(s.modMetricsDesc) +
-          '</div></div>' +
-          '<input id="ag-s-sw-metrics" type="checkbox" switch role="switch" class="ag-s-switch" data-bind-mod="metrics" aria-label="' +
-          escHtml(s.modMetrics) +
-          '" ' +
-          (mods.metrics !== false ? 'checked' : '') +
-          ' />' +
-          '</div></div>' +
-          '<div class="ag-s-row"><div class="ag-s-row-main">' +
-          '<div class="ag-s-row-info"><label class="ag-s-row-label" for="ag-s-sw-quota">' +
-          escHtml(s.modQuota) +
-          '</label><div class="ag-s-row-desc">' +
-          escHtml(s.modQuotaDesc) +
-          '</div></div>' +
-          '<input id="ag-s-sw-quota" type="checkbox" switch role="switch" class="ag-s-switch" data-bind-mod="quota" aria-label="' +
-          escHtml(s.modQuota) +
-          '" ' +
-          (quotaOn ? 'checked' : '') +
-          ' />' +
-          '</div></div>' +
           '<div class="ag-s-row"><div class="ag-s-row-main">' +
           '<div class="ag-s-row-info"><label class="ag-s-row-label" for="ag-s-sw-quota-sidebar">' +
           escHtml(s.quotaSidebarLbl) +
           '</label><div class="ag-s-row-desc">' +
-          escHtml(s.quotaSidebarDesc) +
+          escHtml(analyticsOn ? s.quotaSidebarDescWithAnalytics : s.quotaSidebarDescSolo) +
           '</div></div>' +
           '<input id="ag-s-sw-quota-sidebar" type="checkbox" switch role="switch" class="ag-s-switch" data-bind-mod="quotaSidebar" aria-label="' +
           escHtml(s.quotaSidebarLbl) +
@@ -2086,20 +2203,149 @@
           '</div>' +
           '</div>' +
           '</div>' +
+          '<div class="ag-s-row"><div class="ag-s-row-main">' +
+          '<div class="ag-s-row-info"><label class="ag-s-row-label" for="ag-s-sw-usage-analytics">' +
+          escHtml(s.modAnalytics) +
+          '</label><div class="ag-s-row-desc">' +
+          escHtml(s.modAnalyticsDesc) +
+          '</div></div>' +
+          '<div class="ag-s-row-actions">' +
+          (analyticsOn && typeof window.__ag_open_usage_analytics === 'function'
+            ? '<button type="button" id="ag-s-open-analytics" class="ag-s-inline-btn">' +
+              escHtml(s.openAnalyticsBtn) +
+              '</button>'
+            : '') +
+          '<input id="ag-s-sw-usage-analytics" type="checkbox" switch role="switch" class="ag-s-switch" data-bind-mod="usageAnalytics" aria-label="' +
+          escHtml(s.modAnalytics) +
+          '" ' +
+          (analyticsOn ? 'checked' : '') +
+          ' />' +
+          '</div>' +
+          '</div></div>' +
           '</div>' +
           '</div>' +
-          // Group 2: Optional Enhancements
+          // Group 3: Live Status & Telemetry (Master switch + auto-collapsed dependent sub-options)
           '<div>' +
           '<div class="ag-s-section-head">' +
           '<span class="ag-s-section-title">' +
-          escHtml(s.secOptional) +
+          escHtml(s.secLiveTelemetry) +
           '</span>' +
           '<span class="ag-s-section-hint">' +
-          escHtml(s.secOptionalHint) +
+          escHtml(metricsOn ? s.secLiveTelemetryHintOn : s.secLiveTelemetryHintOff) +
           '</span>' +
           '</div>' +
           '<div class="ag-s-card">' +
-          // Sidebar Activity View
+          '<div class="ag-s-row"><div class="ag-s-row-main">' +
+          '<div class="ag-s-row-info"><label class="ag-s-row-label" for="ag-s-sw-metrics">' +
+          escHtml(s.modMetrics) +
+          '</label><div class="ag-s-row-desc">' +
+          escHtml(s.modMetricsDesc) +
+          '</div></div>' +
+          '<input id="ag-s-sw-metrics" type="checkbox" switch role="switch" class="ag-s-switch" data-bind-mod="metrics" aria-label="' +
+          escHtml(s.modMetrics) +
+          '" ' +
+          (metricsOn ? 'checked' : '') +
+          ' />' +
+          '</div>' +
+          '<div class="ag-s-sublist"' +
+          (metricsOn ? '' : ' hidden') +
+          '><div class="ag-s-sublist-rail">' +
+          // Sub-item 1: Density
+          '<div class="ag-s-subitem"><div class="ag-s-row-main">' +
+          '<div class="ag-s-row-info"><div class="ag-s-sub-label">' +
+          escHtml(s.layoutLbl) +
+          '</div><div class="ag-s-sub-desc">' +
+          escHtml(s.layoutDesc) +
+          '</div></div>' +
+          '<div class="ag-s-seg" role="group" aria-label="' +
+          escHtml(s.layoutLbl) +
+          '">' +
+          '<button type="button" class="ag-s-seg-btn" data-seg="telemetryLayout" data-val="compact" aria-pressed="' +
+          (cfg.telemetryLayout !== 'detailed' ? 'true' : 'false') +
+          '">' +
+          escHtml(s.layoutCompact) +
+          '</button>' +
+          '<button type="button" class="ag-s-seg-btn" data-seg="telemetryLayout" data-val="detailed" aria-pressed="' +
+          (cfg.telemetryLayout === 'detailed' ? 'true' : 'false') +
+          '">' +
+          escHtml(s.layoutDetailed) +
+          '</button>' +
+          '</div>' +
+          '</div></div>' +
+          // Sub-item 2: Cache scope
+          '<div class="ag-s-subitem"><div class="ag-s-row-main">' +
+          '<div class="ag-s-row-info"><div class="ag-s-sub-label">' +
+          escHtml(s.cacheLbl) +
+          '</div><div class="ag-s-sub-desc">' +
+          escHtml(s.cacheDesc) +
+          '</div></div>' +
+          '<div class="ag-s-seg" role="group" aria-label="' +
+          escHtml(s.cacheLbl) +
+          '">' +
+          '<button type="button" class="ag-s-seg-btn" data-seg="telemetryCacheMode" data-val="session" aria-pressed="' +
+          (cfg.telemetryCacheMode !== 'step' ? 'true' : 'false') +
+          '">' +
+          escHtml(s.cacheSession) +
+          '</button>' +
+          '<button type="button" class="ag-s-seg-btn" data-seg="telemetryCacheMode" data-val="step" aria-pressed="' +
+          (cfg.telemetryCacheMode === 'step' ? 'true' : 'false') +
+          '">' +
+          escHtml(s.cacheStep) +
+          '</button>' +
+          '</div>' +
+          '</div></div>' +
+          // Sub-item 3: Model Quota (Panel)
+          '<div class="ag-s-subitem"><div class="ag-s-row-main">' +
+          '<div class="ag-s-row-info"><label class="ag-s-sub-label" for="ag-s-sw-quota" style="cursor:pointer">' +
+          escHtml(s.modQuota) +
+          '</label><div class="ag-s-sub-desc">' +
+          escHtml(s.modQuotaDesc) +
+          '</div></div>' +
+          '<input id="ag-s-sw-quota" type="checkbox" switch role="switch" class="ag-s-switch" data-bind-mod="quota" aria-label="' +
+          escHtml(s.modQuota) +
+          '" ' +
+          (quotaOn ? 'checked' : '') +
+          ' />' +
+          '</div></div>' +
+          // Sub-item 4: SSH Remote Telemetry
+          '<div class="ag-s-subitem"><div class="ag-s-row-main">' +
+          '<div class="ag-s-row-info"><label class="ag-s-sub-label" for="ag-s-sw-ssh" style="cursor:pointer">' +
+          escHtml(s.modSsh) +
+          '</label><div class="ag-s-sub-desc">' +
+          escHtml(s.modSshDesc) +
+          '</div></div>' +
+          '<input id="ag-s-sw-ssh" type="checkbox" switch role="switch" class="ag-s-switch" data-bind-mod="sshRemote" aria-label="' +
+          escHtml(s.modSsh) +
+          '" ' +
+          (sshOn ? 'checked' : '') +
+          ' />' +
+          '</div>' +
+          '<div class="ag-s-subrow"' +
+          (sshOn ? '' : ' hidden') +
+          '>' +
+          '<span class="ag-s-sub-label">' +
+          escHtml(s.sshHostsLbl) +
+          '</span>' +
+          '<div class="ag-s-chips">' +
+          chipsHtml +
+          '</div>' +
+          '</div>' +
+          '</div>' +
+          '</div></div>' +
+          '</div>' +
+          '</div>' +
+          '</div>' +
+          // Group 4: Workflow & Productivity (Opt-in standalone modules)
+          '<div>' +
+          '<div class="ag-s-section-head">' +
+          '<span class="ag-s-section-title">' +
+          escHtml(s.secWorkflow) +
+          '</span>' +
+          '<span class="ag-s-section-hint">' +
+          escHtml(s.secWorkflowHint) +
+          '</span>' +
+          '</div>' +
+          '<div class="ag-s-card">' +
           '<div class="ag-s-row"><div class="ag-s-row-main">' +
           '<div class="ag-s-row-info"><label class="ag-s-row-label" for="ag-s-sw-activity-view">' +
           escHtml(s.modActivityView) +
@@ -2112,7 +2358,6 @@
           (Boolean(mods.activityView) ? 'checked' : '') +
           ' />' +
           '</div></div>' +
-          // Prompt Suggestions
           '<div class="ag-s-row">' +
           '<div class="ag-s-row-main">' +
           '<div class="ag-s-row-info">' +
@@ -2178,153 +2423,8 @@
           '</div>' +
           '</div>' +
           '</div>' +
-          // SSH Remote
-          '<div class="ag-s-row">' +
-          '<div class="ag-s-row-main">' +
-          '<div class="ag-s-row-info"><label class="ag-s-row-label" for="ag-s-sw-ssh">' +
-          escHtml(s.modSsh) +
-          '</label><div class="ag-s-row-desc">' +
-          escHtml(s.modSshDesc) +
-          '</div></div>' +
-          '<input id="ag-s-sw-ssh" type="checkbox" switch role="switch" class="ag-s-switch" data-bind-mod="sshRemote" aria-label="' +
-          escHtml(s.modSsh) +
-          '" ' +
-          (sshOn ? 'checked' : '') +
-          ' />' +
-          '</div>' +
-          '<div class="ag-s-subrow"' +
-          (sshOn ? '' : ' hidden') +
-          '>' +
-          '<span class="ag-s-sub-label">' +
-          escHtml(s.sshHostsLbl) +
-          '</span>' +
-          '<div class="ag-s-chips">' +
-          chipsHtml +
           '</div>' +
           '</div>' +
-          '</div>' +
-          '</div>' +
-          '</div>' +
-          // Group 3: Telemetry Preferences
-          '<div>' +
-          '<div class="ag-s-section-head"><span class="ag-s-section-title">' +
-          escHtml(s.secTelemetry) +
-          '</span></div>' +
-          '<div class="ag-s-card">' +
-          '<div class="ag-s-row"><div class="ag-s-row-main">' +
-          '<div class="ag-s-row-info"><div class="ag-s-row-label">' +
-          escHtml(s.layoutLbl) +
-          '</div><div class="ag-s-row-desc">' +
-          escHtml(s.layoutDesc) +
-          '</div></div>' +
-          '<div class="ag-s-seg" role="group" aria-label="' +
-          escHtml(s.layoutLbl) +
-          '">' +
-          '<button type="button" class="ag-s-seg-btn" data-seg="telemetryLayout" data-val="compact" aria-pressed="' +
-          (cfg.telemetryLayout !== 'detailed' ? 'true' : 'false') +
-          '">' +
-          escHtml(s.layoutCompact) +
-          '</button>' +
-          '<button type="button" class="ag-s-seg-btn" data-seg="telemetryLayout" data-val="detailed" aria-pressed="' +
-          (cfg.telemetryLayout === 'detailed' ? 'true' : 'false') +
-          '">' +
-          escHtml(s.layoutDetailed) +
-          '</button>' +
-          '</div>' +
-          '</div></div>' +
-          '<div class="ag-s-row"><div class="ag-s-row-main">' +
-          '<div class="ag-s-row-info"><div class="ag-s-row-label">' +
-          escHtml(s.cacheLbl) +
-          '</div><div class="ag-s-row-desc">' +
-          escHtml(s.cacheDesc) +
-          '</div></div>' +
-          '<div class="ag-s-seg" role="group" aria-label="' +
-          escHtml(s.cacheLbl) +
-          '">' +
-          '<button type="button" class="ag-s-seg-btn" data-seg="telemetryCacheMode" data-val="session" aria-pressed="' +
-          (cfg.telemetryCacheMode !== 'step' ? 'true' : 'false') +
-          '">' +
-          escHtml(s.cacheSession) +
-          '</button>' +
-          '<button type="button" class="ag-s-seg-btn" data-seg="telemetryCacheMode" data-val="step" aria-pressed="' +
-          (cfg.telemetryCacheMode === 'step' ? 'true' : 'false') +
-          '">' +
-          escHtml(s.cacheStep) +
-          '</button>' +
-          '</div>' +
-          '</div></div>' +
-          '</div>' +
-          '</div>' +
-          // Group 4: Custom Fonts (Global or Split: UI / Chat / Code — clean native dropdown triggers)
-          (() => {
-            const f = normalizeLocalFonts(cfg.fonts);
-            const isSplit = f.mode === 'split';
-            const hasCustomFont = Boolean(f.global || f.ui || f.chat || f.code);
-            const mkFontRow = (slot, lbl, desc) => {
-              const cur = f[slot] || '';
-              const display = cur || s.fontCodexDefault;
-              return (
-                '<div class="ag-s-row"><div class="ag-s-row-main">' +
-                '<div class="ag-s-row-info"><div class="ag-s-row-label">' +
-                escHtml(lbl) +
-                '</div><div class="ag-s-row-desc">' +
-                escHtml(desc) +
-                '</div></div>' +
-                '<button type="button" class="ag-s-pill-trigger ag-s-font-trigger" data-font-trigger="' +
-                slot +
-                '" aria-haspopup="menu" aria-expanded="false">' +
-                '<span class="ag-s-font-trigger-name">' +
-                escHtml(display) +
-                '</span>' +
-                '<svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" style="opacity:0.6;flex-shrink:0"><path d="M4 6l4 4 4-4"/></svg>' +
-                '</button>' +
-                '</div></div>'
-              );
-            };
-
-            return (
-              '<div>' +
-              '<div class="ag-s-section-head">' +
-              '<span class="ag-s-section-title">' +
-              escHtml(s.secFonts) +
-              '</span>' +
-              (hasCustomFont
-                ? '<button type="button" id="ag-s-fonts-reset" class="ag-s-link-btn">' +
-                  escHtml(s.fontsResetBtn) +
-                  '</button>'
-                : '') +
-              '</div>' +
-              '<div class="ag-s-card">' +
-              '<div class="ag-s-row"><div class="ag-s-row-main">' +
-              '<div class="ag-s-row-info"><div class="ag-s-row-label">' +
-              escHtml(s.fontsModeLbl) +
-              '</div><div class="ag-s-row-desc">' +
-              escHtml(s.fontsModeDesc) +
-              '</div></div>' +
-              '<div class="ag-s-seg" role="group" aria-label="' +
-              escHtml(s.fontsModeLbl) +
-              '">' +
-              '<button type="button" class="ag-s-seg-btn" data-font-mode="global" aria-pressed="' +
-              (!isSplit ? 'true' : 'false') +
-              '">' +
-              escHtml(s.fontsModeGlobal) +
-              '</button>' +
-              '<button type="button" class="ag-s-seg-btn" data-font-mode="split" aria-pressed="' +
-              (isSplit ? 'true' : 'false') +
-              '">' +
-              escHtml(s.fontsModeSplit) +
-              '</button>' +
-              '</div>' +
-              '</div></div>' +
-              (isSplit
-                ? mkFontRow('ui', s.fontUiLbl, s.fontUiDesc) +
-                  mkFontRow('chat', s.fontChatLbl, s.fontChatDesc) +
-                  mkFontRow('code', s.fontCodeLbl, s.fontCodeDesc)
-                : mkFontRow('global', s.fontGlobalLbl, s.fontGlobalDesc)) +
-              '</div>' +
-              '</div>'
-            );
-          })() +
           // Group 5: Plugin Version & Updates
           (() => {
             const u = uiState.update || {};
@@ -2628,6 +2728,25 @@
             return;
           }
 
+          if (ev.target && ev.target.closest && ev.target.closest('#ag-s-fonts-toggle')) {
+            ev.preventDefault();
+            ev.stopPropagation();
+            window.__ag_settings_fonts_open = !Boolean(window.__ag_settings_fonts_open);
+            if (!window.__ag_settings_fonts_open) hideFontMenu({ restoreFocus: false });
+            renderPane();
+            return;
+          }
+
+          if (ev.target && ev.target.closest && ev.target.closest('#ag-s-open-analytics')) {
+            ev.preventDefault();
+            ev.stopPropagation();
+            setCodexTabOpen(false);
+            if (typeof window.__ag_open_usage_analytics === 'function') {
+              window.__ag_open_usage_analytics();
+            }
+            return;
+          }
+
           if (ev.target && ev.target.closest && ev.target.closest('#ag-s-fonts-reset')) {
             hideFontMenu({ restoreFocus: false });
             commitPatch({ fonts: { global: '', ui: '', chat: '', code: '' } });
@@ -2771,6 +2890,10 @@
         if (navWrap.parentElement !== firstNavGroup) {
           firstNavGroup.appendChild(navWrap);
           justMounted = true;
+        }
+        const analyticsNav = document.getElementById('ag-analytics-nav-btn');
+        if (analyticsNav && analyticsNav.parentElement === firstNavGroup && navWrap.nextElementSibling !== analyticsNav) {
+          firstNavGroup.insertBefore(analyticsNav, navWrap.nextElementSibling || null);
         }
 
         let pane = document.getElementById('ag-settings-pane');

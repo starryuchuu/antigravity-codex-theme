@@ -383,6 +383,7 @@ export async function runInstall(options = {}) {
     'quota',
     'quotaSidebar',
     'activityView',
+    'usageAnalytics',
     'sshRemote',
     'promptSuggestions',
     'deadlockHealer',
@@ -428,6 +429,15 @@ export async function runInstall(options = {}) {
     currentCfg.modules.activityView = false;
   } else if (typeof currentCfg.modules.activityView !== 'boolean') {
     currentCfg.modules.activityView = false;
+  }
+  if (
+    typeof currentCfg.modules.usageAnalytics !== 'boolean' ||
+    !fs.existsSync(path.join(targetCore, 'runtime', '68-usage-analytics.js')) ||
+    !fs.existsSync(path.join(targetCore, 'styles', '42-usage-analytics.css')) ||
+    !fs.existsSync(path.join(targetCore, 'daemon', 'usage-analytics.mjs')) ||
+    !fs.existsSync(path.join(targetCore, 'daemon', 'protobuf.mjs'))
+  ) {
+    currentCfg.modules.usageAnalytics = false;
   }
   if (
     !fs.existsSync(path.join(targetCore, 'runtime', '70-prompt-suggestions.js')) ||
@@ -636,6 +646,7 @@ async function runRollback() {
 export async function runUninstall({
   targetDir = path.resolve(getArg('--target-dir', resolveDefaultTargetDir())),
   scriptsDir = path.join(os.homedir(), '.gemini', 'antigravity', 'scripts'),
+  cacheDir = path.join(os.homedir(), '.gemini', 'antigravity', 'cache', 'codex-theme'),
   uninstallSystemServiceImpl = uninstallSystemService,
   removeCdpLaunchersImpl = removeCdpLaunchers,
   spawnSyncImpl = spawnSync,
@@ -647,6 +658,14 @@ export async function runUninstall({
 
   uninstallSystemServiceImpl(targetDir);
   removeCdpLaunchersImpl();
+  if (cacheDir) {
+    try {
+      fs.rmSync(cacheDir, {
+        recursive: true,
+        force: true
+      });
+    } catch {}
+  }
 
   try {
     const wrapperSt = fs.lstatSync(wrapperDaemon, { throwIfNoEntry: false });
@@ -813,14 +832,14 @@ async function main() {
     }
     default:
       console.log(`antigravity-codex-theme CLI Usage:
-  node install.mjs install        [--channel auto|stable|insiders] [--preset codex-pure-white|codex-dark] [--only theme,i18n,metrics,fixes,suggest] [--without <list>] [--minimal] [--with-launcher] [--manual] [--sync-user]
+  node install.mjs install        [--channel auto|stable|insiders] [--preset codex-pure-white|codex-dark] [--only theme,i18n,metrics,fixes,suggest,activity,analytics] [--without <list>] [--minimal] [--with-launcher] [--manual] [--sync-user]
   node install.mjs update         [--check] [--ref <branch|tag>] [--manual]
   node install.mjs relaunch       [--channel auto|stable|insiders] [--force]
   node install.mjs doctor         [--channel auto|stable|insiders]
   node install.mjs verify         [--safe-mode] [--channel auto|stable|insiders]
   node install.mjs rollback
   node install.mjs uninstall
-  node install.mjs sparse-paths   [--only theme,i18n,metrics,fixes,suggest] [--without <list>] [--json]
+  node install.mjs sparse-paths   [--only theme,i18n,metrics,fixes,suggest,activity,analytics] [--without <list>] [--json]
   node install.mjs build-manifest
   node install.mjs pack`);
       break;

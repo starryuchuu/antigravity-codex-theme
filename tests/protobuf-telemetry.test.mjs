@@ -221,3 +221,32 @@ test('computeSegPcts & buildTurnSummaries compute balanced bar percentages and t
   assert.equal(fmtTok(1500), '1.5k');
   assert.equal(fmtTok(1500000), '1.50M');
 });
+
+test('buildTurnSummaries filters buffered sub-steps (<0.5s or >1000 tok/s) while preserving long-TTFT and fast models', () => {
+  // 1. Exclusively buffered tool-call steps (5 x 0.2s) -> falls back cleanly to E2E (29 tok/s, never 1500)
+  const bufferedOnly = Array.from({ length: 5 }, (_, i) => ({
+    idx: i, inTok: 1000, outTok: 300, cacheWrite: 0, cacheRead: 0, ctx: 1000, maxCtx: 512000,
+    maxStepIdx: 2 + i, modelName: 'Gemini 4 Neon (High)', thinkTok: 120, respTok: 180,
+    ttft: 10.0, stream: 0.2, totDur: 10.2
+  }));
+  const bufferedTurns = buildTurnSummaries(bufferedOnly, [1], 0, 256000);
+  assert.equal(bufferedTurns[0].tps, 29);
+  assert.equal(bufferedTurns[0].e2eTps, 29.4);
+
+  // 2. Long-TTFT Extra High turn mixed with tiny buffered calls -> keeps real streaming TPS (134 tok/s)
+  const longTtftMixed = [
+    { idx: 0, inTok: 1000, outTok: 2771, cacheWrite: 0, cacheRead: 300000, ctx: 301000, maxCtx: 512000, maxStepIdx: 2, modelName: 'Gemini 4 Neon (Extra High)', thinkTok: 631, respTok: 2140, ttft: 107.85, stream: 18.21, totDur: 126.06 },
+    { idx: 1, inTok: 1000, outTok: 128, cacheWrite: 0, cacheRead: 300000, ctx: 301000, maxCtx: 512000, maxStepIdx: 3, modelName: 'Gemini 4 Neon (Extra High)', thinkTok: 63, respTok: 65, ttft: 33.03, stream: 0.2, totDur: 33.23 },
+    { idx: 2, inTok: 1000, outTok: 1500, cacheWrite: 0, cacheRead: 300000, ctx: 301000, maxCtx: 512000, maxStepIdx: 4, modelName: 'Gemini 4 Neon (Extra High)', thinkTok: 700, respTok: 800, ttft: 20.0, stream: 0.8, totDur: 20.8 },
+    { idx: 3, inTok: 1000, outTok: 3369, cacheWrite: 0, cacheRead: 300000, ctx: 301000, maxCtx: 512000, maxStepIdx: 5, modelName: 'Gemini 4 Neon (Extra High)', thinkTok: 1707, respTok: 1662, ttft: 101.62, stream: 27.5, totDur: 129.12 }
+  ];
+  const extraHighTurns = buildTurnSummaries(longTtftMixed, [1], 0, 256000);
+  assert.equal(extraHighTurns[0].tps, 134);
+
+  // 3. Fast model (Gemini 4 Hydrogen / Flash) streaming at 650 tok/s -> preserved cleanly under 1000 cap
+  const fastModel = [
+    { idx: 0, inTok: 1000, outTok: 1300, cacheWrite: 0, cacheRead: 10000, ctx: 11000, maxCtx: 512000, maxStepIdx: 2, modelName: 'Gemini 4 Hydrogen (High)', thinkTok: 500, respTok: 800, ttft: 5.0, stream: 2.0, totDur: 7.0 }
+  ];
+  const fastTurns = buildTurnSummaries(fastModel, [1], 0, 256000);
+  assert.equal(fastTurns[0].tps, 650);
+});

@@ -15,7 +15,7 @@ export const CORE_DIR = path.join(ROOT_DIR, 'core');
 export const STYLES_DIR = path.join(CORE_DIR, 'styles');
 export const RUNTIME_DIR = path.join(CORE_DIR, 'runtime');
 export const USER_DIR = path.join(ROOT_DIR, 'user');
-export const BASE_VERSION = '1.4.5';
+export const BASE_VERSION = '1.5.0';
 export const DAEMON_BOOT_ID = `${process.pid}-${crypto.randomBytes(6).toString('hex')}`;
 
 export function parseDaemonCliArgs(argv = process.argv.slice(2)) {
@@ -157,6 +157,7 @@ const EDITABLE_MODULE_KEYS = new Set([
   'quota',
   'quotaSidebar',
   'activityView',
+  'usageAnalytics',
   'promptSuggestions',
   'sshRemote',
   'deadlockHealer',
@@ -309,6 +310,7 @@ export function createBundleController({
       quota: true,
       quotaSidebar: true,
       activityView: false,
+      usageAnalytics: false,
       sshRemote: false,
       promptSuggestions: false,
       deadlockHealer: true,
@@ -386,6 +388,7 @@ export function createBundleController({
         quota: true,
         quotaSidebar: true,
         activityView: false,
+        usageAnalytics: false,
         sshRemote: false,
         promptSuggestions: false,
         deadlockHealer: true,
@@ -407,6 +410,11 @@ export function createBundleController({
       fs.existsSync(path.join(CORE_DIR, 'daemon', 'sqlite-metrics.mjs'));
     const hasQuotaFiles = fs.existsSync(path.join(RUNTIME_DIR, '55-quota-ui.js'));
     const hasActivityViewFiles = fs.existsSync(path.join(RUNTIME_DIR, '65-activity-view.js'));
+    const hasUsageAnalyticsFiles =
+      fs.existsSync(path.join(RUNTIME_DIR, '68-usage-analytics.js')) &&
+      fs.existsSync(path.join(STYLES_DIR, '42-usage-analytics.css')) &&
+      fs.existsSync(path.join(CORE_DIR, 'daemon', 'usage-analytics.mjs')) &&
+      fs.existsSync(path.join(CORE_DIR, 'daemon', 'protobuf.mjs'));
     const hasPromptSuggestFiles =
       fs.existsSync(path.join(RUNTIME_DIR, '70-prompt-suggestions.js')) &&
       fs.existsSync(path.join(CORE_DIR, 'daemon', 'prompt-suggest.mjs'));
@@ -422,6 +430,7 @@ export function createBundleController({
       modules.quotaSidebar = false;
     }
     if (!hasActivityViewFiles) modules.activityView = false;
+    if (!hasUsageAnalyticsFiles) modules.usageAnalytics = false;
     if (!hasPromptSuggestFiles) modules.promptSuggestions = false;
     if (!hasGuardsFile) {
       modules.deadlockHealer = false;
@@ -489,6 +498,7 @@ export function createBundleController({
       if (base === '35-quota.css') return Boolean(modules.quota || modules.quotaSidebar);
       if (base === '38-activity-view.css') return Boolean(modules.activityView);
       if (base === '40-prompt-suggestions.css') return Boolean(modules.promptSuggestions);
+      if (base === '42-usage-analytics.css') return Boolean(modules.usageAnalytics);
       if (base === '45-settings-ui.css') return Boolean(enabled);
       return modules.theme !== false;
     });

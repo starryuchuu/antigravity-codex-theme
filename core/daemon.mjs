@@ -4,6 +4,7 @@
  */
 import fs from 'node:fs';
 import path from 'node:path';
+import os from 'node:os';
 import { fileURLToPath } from 'node:url';
 import {
   parseDaemonCliArgs,
@@ -34,6 +35,8 @@ const lsLogMod = await loadOptionalModule('daemon/ls-log.mjs');
 const sqliteMetricsMod = await loadOptionalModule('daemon/sqlite-metrics.mjs');
 const promptSuggestMod = await loadOptionalModule('daemon/prompt-suggest.mjs');
 const activityPreviewsMod = await loadOptionalModule('daemon/activity-previews.mjs');
+
+const usageAnalyticsMod = await loadOptionalModule('daemon/usage-analytics.mjs');
 
 const parseProto = protoMod?.parseProto || null;
 const parseGenMetadataRow = protoMod?.parseGenMetadataRow || null;
@@ -81,6 +84,13 @@ const activityPreviewReader = activityPreviewsMod
     })
   : null;
 
+const usageAnalyticsReader = usageAnalyticsMod
+  ? usageAnalyticsMod.createUsageAnalyticsReader({
+      getDatabaseSync: () => DatabaseSync,
+      cacheFile: path.join(os.homedir(), '.gemini', 'antigravity', 'cache', 'codex-theme', 'usage-analytics.json')
+    })
+  : null;
+
 let activePidLock = null;
 let syncTimer = null;
 let daemonStopping = false;
@@ -123,6 +133,7 @@ const cdpManager = createCdpManager({
   metricsReader,
   promptSuggester,
   activityPreviewReader,
+  usageAnalyticsReader,
   hasSqlite: () => Boolean(DatabaseSync && sqliteMetricsMod),
   runOnce: cliOpts.runOnce,
   safeMode: cliOpts.safeMode,

@@ -1658,6 +1658,42 @@ test('75-settings-ui never leaves empty status=error when hot-reloading mid-rech
   hTimeout.cleanup();
 });
 
+test('75-settings-ui groups settings by domain and hides dependent sub-options for partial-enablement users', () => {
+  // Partial user: only theme OFF + i18n ON + usageAnalytics ON, metrics OFF, quotaSidebar OFF
+  const h = createSettingsUiHarness();
+  h.mount('1.4.5-stable-partial', {
+    coreHash: 'core-1',
+    daemonBootId: 'boot-1',
+    modules: {
+      theme: false,
+      i18n: true,
+      metrics: false,
+      quota: true,
+      quotaSidebar: false,
+      usageAnalytics: true,
+      activityView: false,
+      promptSuggestions: false,
+      sshRemote: false
+    }
+  });
+  const html = h.getPaneHtml();
+  const secPos = (title) => html.indexOf('<span class="ag-s-section-title">' + title + '</span>');
+  for (const heading of ['外观与语言', '额度与用量分析', '实时状态栏与统计', '效率增强', '版本与更新']) {
+    assert.ok(secPos(heading) > 0, 'Settings renders domain section: ' + heading);
+  }
+  assert.ok(secPos('外观与语言') < secPos('额度与用量分析'));
+  assert.ok(secPos('额度与用量分析') < secPos('实时状态栏与统计'));
+  assert.ok(secPos('实时状态栏与统计') < secPos('效率增强'));
+  assert.ok(secPos('效率增强') < secPos('版本与更新'));
+  assert.match(html, /跟随 IDE 默认/, 'Font default label reflects theme:false');
+  assert.match(html, /开启后可配置密度、面板额度与 SSH/, 'Metrics OFF shows collapsed hint');
+  assert.match(html, /id="ag-s-sw-metrics"[\s\S]*?<div class="ag-s-sublist" hidden>/, 'Metrics dependent sub-options stay hidden when metrics is OFF');
+  assert.match(html, /id="ag-s-fonts-toggle"[^>]*aria-expanded="false"/, 'Typography panel starts collapsed');
+  h.clickInPane('#ag-s-fonts-toggle');
+  assert.match(h.getPaneHtml(), /id="ag-s-fonts-toggle"[^>]*aria-expanded="true"/, 'Clicking toggle expands typography panel');
+  h.cleanup();
+});
+
 test('00-head.js enabled:false sets exact PATCH_VERSION (no -disabled loop) and clears __ag_on_route_change (Global-A)', () => {
   const code = ['00-head.js', '90-tail.js']
     .map((f) => fs.readFileSync(path.join(ROOT_DIR, 'core', 'runtime', f), 'utf8'))

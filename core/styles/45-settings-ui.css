@@ -412,6 +412,104 @@ html[data-ag-preset]:not([data-ag-theme-mode="dark"]):not(:has(> body.dark)) :is
   display: none !important;
 }
 
+#ag-settings-pane .ag-s-sublist {
+  margin-top: 12px;
+  padding-top: 4px;
+  border-top: 1px dashed var(--ag-s-hairline);
+}
+
+#ag-settings-pane .ag-s-sublist[hidden] {
+  display: none !important;
+}
+
+#ag-settings-pane .ag-s-sublist-rail {
+  margin-left: 2px;
+  padding-left: 12px;
+  border-left: 2px solid var(--ag-s-hairline);
+  display: flex;
+  flex-direction: column;
+}
+
+#ag-settings-pane .ag-s-subitem {
+  padding: 9px 0;
+}
+
+#ag-settings-pane .ag-s-subitem:first-child {
+  padding-top: 6px;
+}
+
+#ag-settings-pane .ag-s-subitem:last-child {
+  padding-bottom: 2px;
+}
+
+#ag-settings-pane .ag-s-subitem + .ag-s-subitem {
+  border-top: 1px solid var(--ag-s-hairline);
+}
+
+#ag-settings-pane .ag-s-subitem .ag-s-subrow {
+  margin-top: 9px;
+  padding-top: 9px;
+}
+
+#ag-settings-pane .ag-s-row-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+#ag-settings-pane .ag-s-inline-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  border: 1px solid var(--ag-s-border) !important;
+  background-color: var(--ag-s-surface) !important;
+  color: var(--ag-s-fg-2) !important;
+  font-family: var(--ag-s-font) !important;
+  font-size: 11.5px !important;
+  line-height: 16px !important;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 120ms ease, color 120ms ease, border-color 120ms ease;
+}
+
+#ag-settings-pane .ag-s-inline-btn:hover {
+  background-color: var(--ag-s-selected) !important;
+  color: var(--ag-s-fg) !important;
+}
+
+#ag-settings-pane .ag-s-inline-btn:focus-visible {
+  outline: 2px solid var(--ag-s-focus);
+  outline-offset: 2px;
+}
+
+#ag-settings-pane .ag-s-inline-btn .ag-s-chev {
+  transition: transform 150ms ease;
+  opacity: 0.65;
+}
+
+#ag-settings-pane .ag-s-inline-btn[aria-expanded="true"] .ag-s-chev {
+  transform: rotate(180deg);
+}
+
+#ag-settings-pane .ag-s-summary-pill {
+  display: inline-flex;
+  align-items: center;
+  max-width: 240px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background-color: var(--ag-s-surface);
+  color: var(--ag-s-fg-3) !important;
+  font-size: 11px !important;
+  line-height: 17px !important;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 #ag-settings-pane .ag-s-sub-label {
   font-size: 12px !important;
   line-height: 17px !important;

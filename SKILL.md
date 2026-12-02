@@ -36,6 +36,7 @@ Users can install all features or only the modules they request:
 | `fixes` | `modules.deadlockHealer`, `modules.zoomShortcuts` | Settings modal router deadlock fix & `Cmd/Ctrl + -/=/0` zoom shortcuts (`10-guards.js`) |
 | `suggest` | `modules.promptSuggestions` | Opt-in (default `false`) Claude Code-style Ghost Text + `Tab`/`→` prompt suggestions via persistent background `agy` worker (`prompt-suggest.mjs`, `70-prompt-suggestions.js`, `40-prompt-suggestions.css`) |
 | `activity` | `modules.activityView` | Opt-in (default `false`) Codex-style Sidebar Activity View (`⌥⌘U` / `Ctrl+Alt+U`) with 5-state attention grouping, daily timeline, 2-line read-only SQLite previews, and filters (`activity-previews.mjs`, `65-activity-view.js`, `38-activity-view.css`) |
+| `analytics` | `modules.usageAnalytics` | Opt-in (default `false`) standalone local Usage & Analytics multi-chart dashboard in Settings with trends, speed curve, 7×24 & 26w heatmaps, 4 distribution donuts, and paginated per-request trace logs (`usage-analytics.mjs`, `68-usage-analytics.js`, `42-usage-analytics.css`) |
 
 ## 3. Standard & Selective Workflows
 
@@ -60,7 +61,7 @@ node install.mjs update --check
 node install.mjs update
 ```
 Optional flags:
-- `--only theme,i18n,metrics,fixes,suggest,activity`: enable only the specified feature groups (`suggest` and `activity` are opt-in and off by default unless listed)
+- `--only theme,i18n,metrics,fixes,suggest,activity,analytics`: enable only the specified feature groups (`suggest`, `activity`, and `analytics` are opt-in and off by default unless listed)
 - `--without <features>`: exclude specific feature groups
 - `--minimal`: prune excluded feature files inside `~/.gemini/antigravity/codex-theme/core` and rebuild its manifest
 - `--with-launcher`: (macOS only) optionally create `~/Applications/Antigravity (Codex Theme).app`; by default macOS uses single-icon mode (`single-icon-m2-relay`) with no duplicate app icon
@@ -92,7 +93,7 @@ If `--safe-mode` works cleanly, inspect `~/.gemini/antigravity/codex-theme/user/
 
 ### Configuration Tweaks (Embedded Settings UI or Hot-Reloaded `user/config.json`)
 Users can toggle modules, pick prompt-suggestion models, edit `sshHosts`, trigger manual reload, and check/apply plugin updates visually inside Antigravity under **Settings → Codex Theme** (`设置 → Codex 主题`), or edit `~/.gemini/antigravity/codex-theme/user/config.json`:
-- **Toggle individual modules**: `"modules": { "theme": true, "i18n": true, "metrics": true, "activityView": false, "sshRemote": false, "promptSuggestions": false, "deadlockHealer": true, "zoomShortcuts": true, "cdpAutoRelaunch": true }`
+- **Toggle individual modules**: `"modules": { "theme": true, "i18n": true, "metrics": true, "quota": true, "quotaSidebar": true, "usageAnalytics": false, "activityView": false, "sshRemote": false, "promptSuggestions": false, "deadlockHealer": true, "zoomShortcuts": true, "cdpAutoRelaunch": true }`
 - **Enable opt-in prompt suggestions** (zero overhead / no `agy` process when disabled): set `"modules": { "promptSuggestions": true }` (optional `"promptSuggestionModel": "gemini-3.8-flash-low"`)
 - **Enable opt-in SSH Remote telemetry** (reads remote SQLite via read-only `python3` over `ssh`, strips all conversation text remotely, zero local `.db` copy): set `"modules": { "sshRemote": true }` and `"sshHosts": ["your-ssh-host"]`
 - **Switch status bar density**: `"telemetryLayout": "detailed"` (`"compact"` is default)
