@@ -6,8 +6,10 @@ import path from 'node:path';
 import http from 'node:http';
 import vm from 'node:vm';
 import { EventEmitter } from 'node:events';
+import { spawn, spawnSync } from 'node:child_process';
 import { DatabaseSync } from 'node:sqlite';
 import { CACHE_SCHEMA_VERSION, createUsageAnalyticsReader } from '../core/daemon/usage-analytics.mjs';
+import { createSshRemoteController, REMOTE_PY_EXTRACTOR } from '../core/daemon/ssh-remote.mjs';
 import { createBundleController, sanitizeConfigPatch } from '../core/daemon/paths.mjs';
 import { createCdpManager } from '../core/daemon/cdp-bridge.mjs';
 
@@ -89,6 +91,116 @@ function createDb(dir, dbId, { created, project = 'workspace', steps = [], rows 
 function reader(cacheFile = null, Db = DatabaseSync) {
   return createUsageAnalyticsReader({ getDatabaseSync: () => Db, cacheFile });
 }
+
+test('SSH analytics reads filtered SQLite snapshots, reuses unchanged rollups and invalidates a removed fork parent', async t => {
+  if (spawnSync('python3', ['--version']).status !== 0) return t.skip('python3 not installed');
+  const home = tempDir(t);
+  const dir = path.join(home, '.gemini', 'antigravity', 'conversations');
+  fs.mkdirSync(dir, { recursive: true });
+  const script = path.join(home, 'metrics_reader.py');
+  fs.writeFileSync(script, REMOTE_PY_EXTRACTOR);
+  const secret = 'private-error-and-prompt';
+  const parent = createDb(dir, id(1), { created: nowMs, rows: [generation(0)] });
+  const fork = createDb(dir, id(2), {
+    created: nowMs, project: 'remote-project', refs: [[id(1), 0]],
+    steps: [[1, 15, nowMs]],
+    rows: [generation(0), Buffer.concat([generation(2), proto([[99, secret]])])]
+  });
+  const db = new DatabaseSync(fork);
+  db.exec('ALTER TABLE steps ADD COLUMN step_payload BLOB');
+  db.prepare('INSERT INTO steps VALUES (?, ?, ?, ?)').run(3, 14, null, proto([[19, proto([[2, secret]])]]));
+  db.prepare('INSERT INTO gen_metadata VALUES (?, ?)').run(2, proto([[2, 4], [1, proto([
+    [4, proto([[2, 5]])], [17, proto([[3, secret]])], [21, model]
+  ])]]));
+  db.close();
+
+  let connections = 0;
+  const ctrl = createSshRemoteController({ spawnImpl() {
+    connections++;
+    return spawn('python3', ['-u', script, '--serve'], { env: { ...process.env, HOME: home } });
+  } });
+  t.after(() => ctrl.stop());
+  const cfg = { enabled: true, modules: { sshRemote: true }, sshHosts: ['test-host'] };
+  assert.equal(ctrl.requestUsage('unlisted', { usage: 'list' }, cfg), null);
+  assert.equal(ctrl.requestUsage('test-host', { usage: 'list' }, { ...cfg, modules: {} }), null);
+  assert.equal(connections, 0);
+  const request = async req => {
+    const response = await ctrl.requestUsage('test-host', req, cfg);
+    assert.doesNotMatch(JSON.stringify(response), new RegExp(Buffer.from(secret).toString('hex')));
+    return response;
+  };
+  const get = reader().getRemoteUsageAnalytics;
+  const opts = { nowMs, range: '7d' };
+  const first = await get('test-host', request, opts);
+  assert.equal(first.scanStats.parsedDbs, 2);
+  assert.equal(first.kpis.totalTok, 405);
+  assert.equal(first.kpis.userTurns, 1);
+  assert.equal(first.logs.errorCount, 1);
+  assert.equal(first.logs.items.find(item => item.errMsg).errMsg, 'Request failed');
+  assert.ok(first.logs.items.every(item => !item.fallbackTitle));
+  assert.ok(first.filterOptions.projects.includes('remote-project'));
+  const cached = await get('test-host', request, { ...opts, logFilter: 'error' });
+  assert.equal(cached.scanStats.cachedDbs, 2);
+  assert.equal(cached.logs.totalMatched, 1);
+  fs.unlinkSync(parent);
+  const updated = await get('test-host', request, opts);
+  assert.equal(updated.scanStats.parsedDbs, 1);
+  assert.equal(updated.kpis.totalTok, 405);
+  assert.equal(connections, 1);
+});
+
+test('SSH analytics preserves completed batches after mid-scan failure, isolates bad snapshots, reuses cached snapshots and evicts removed hosts', async () => {
+  const analytics = reader();
+  const dbs = Array.from({ length: 18 }, (_, i) => [id(i + 1), `sig-${i + 1}:100|0:0`, nowMs]);
+  const validSnapshot = {
+    trajectoryType: 4,
+    metadata: proto([[2, proto([[1, Math.floor(nowMs / 1000)]])], [18, 'remote-proj']]).toString('hex'),
+    parentRefs: [],
+    steps: [[1, 15, proto([[1, proto([[1, Math.floor(nowMs / 1000)]])]]).toString('hex')]],
+    generations: [[0, generation(1).toString('hex')]]
+  };
+  let readAttempts = 0;
+  let listCalls = 0;
+  const readBatches = [];
+  const request = async req => {
+    if (req.usage === 'list') {
+      listCalls++;
+      return { dbs };
+    }
+    readAttempts++;
+    readBatches.push(req.cids);
+    if (readAttempts === 2) return null; // Fail batch 2 on first scan
+    return {
+      snapshots: req.cids.map(cid => (cid === id(2) ? { trajectoryType: 4, parentRefs: null } : validSnapshot))
+    };
+  };
+
+  await assert.rejects(() => analytics.getRemoteUsageAnalytics('edge-host', request, { nowMs, range: '7d' }), /ssh-unavailable/);
+  assert.deepEqual(readBatches.map(b => b.length), [16, 2]);
+
+  // Retry should skip the 15 valid DBs parsed in batch 1 and only re-read the 1 bad DB + 2 remaining DBs.
+  const recovered = await analytics.getRemoteUsageAnalytics('edge-host', request, { nowMs, range: '7d' });
+  assert.equal(readBatches.length, 3);
+  assert.equal(readBatches[2].length, 3);
+  assert.equal(recovered.scanStats.cachedDbs, 15);
+  assert.equal(recovered.scanStats.parsedDbs, 2);
+  assert.equal(recovered.scanStats.failedDbs, 1);
+
+  // Filter/page reuse skips SSH list/read completely once a full snapshot exists.
+  const listBeforeReuse = listCalls;
+  const readsBeforeReuse = readAttempts;
+  const reused = await analytics.getRemoteUsageAnalytics('edge-host', request, { nowMs, range: '30d', reuseRemoteSnapshot: true });
+  assert.equal(listCalls, listBeforeReuse);
+  assert.equal(readAttempts, readsBeforeReuse);
+  assert.equal(reused.scanStats.cachedDbs, 17);
+  assert.equal(reused.scanStats.failedDbs, 1);
+
+  // Removing the host evicts cached entries and snapshots.
+  analytics.syncRemoteHosts([]);
+  await analytics.getRemoteUsageAnalytics('edge-host', request, { nowMs, range: '7d', reuseRemoteSnapshot: true });
+  assert.equal(listCalls, listBeforeReuse + 1);
+  assert.equal(readAttempts, readsBeforeReuse + 2);
+});
 
 test('real SQLite generation and step metadata produce day-level KPI, model, effort and workspace totals', async t => {
   const dir = tempDir(t);

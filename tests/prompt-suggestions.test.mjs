@@ -4,6 +4,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import http from 'node:http';
+import os from 'node:os';
 import path from 'node:path';
 import vm from 'node:vm';
 import { EventEmitter } from 'node:events';
@@ -12,8 +14,10 @@ import {
   PROMPT_SUGGEST_SYSTEM_INSTRUCTION,
   buildPromptSuggestionPrompt,
   cleanPromptSuggestionText,
-  createPromptSuggestionEngine
+  createPromptSuggestionEngine,
+  resolveAgyCliBinary
 } from '../core/daemon/prompt-suggest.mjs';
+import { createCdpManager } from '../core/daemon/cdp-bridge.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT_DIR = path.resolve(__dirname, '..');
@@ -123,7 +127,7 @@ test('worker rotation waits for old agy exit, ignores stale events, and never le
     maxTurnsPerWorker: 1
   });
 
-  engine.syncState();
+  engine.syncState({ eagerStart: true });
   assert.equal(spawned.length, 1);
   const workerA = spawned[0];
 
@@ -201,7 +205,7 @@ test('stop() escalates to SIGKILL when a hung agy worker ignores SIGTERM', async
     restartGraceMs: 15
   });
 
-  engine.syncState();
+  engine.syncState({ eagerStart: true });
   const workerA = spawned[0];
   engine.stop({ wantRestart: true });
   assert.deepEqual(workerA.signals, ['SIGTERM']);
@@ -239,13 +243,13 @@ test('model switch serializes teardown before spawning new model and disabling d
     restartGraceMs: 15
   });
 
-  engine.syncState();
+  engine.syncState({ eagerStart: true });
   assert.equal(spawned.length, 1);
   const workerA = spawned[0];
 
   // Switch model while Worker A is running -> must retire A first, NOT spawn B concurrently
   cfg.promptSuggestionModel = 'gemini-4-neon-medium';
-  engine.syncState();
+  engine.syncState({ eagerStart: true });
   assert.deepEqual(workerA.signals, ['SIGTERM']);
   assert.equal(spawned.length, 1, 'model switch must not spawn concurrently while old worker is alive');
 
@@ -256,7 +260,7 @@ test('model switch serializes teardown before spawning new model and disabling d
 
   // Now trigger another model switch, then disable before workerB exits -> must NOT spawn workerC
   cfg.promptSuggestionModel = 'gemini-3.8-flash-high';
-  engine.syncState();
+  engine.syncState({ eagerStart: true });
   cfg.modules.promptSuggestions = false;
   engine.syncState();
   spawned[1].finishExit(0, 'SIGTERM');
@@ -291,7 +295,7 @@ test('backend prompt instructions & per-turn payload enforce strict cross-sessio
     }
   });
 
-  engine.syncState();
+  engine.syncState({ eagerStart: true });
   const worker = spawned[0];
   worker.emitStdout({ event: 'init' });
   worker.emitStdout({ event: 'result', result: { response: 'OK' } });
@@ -335,7 +339,7 @@ test('dropped, aborted, crashed, error, and timed-out requests never poison cach
     turnTimeoutMs: 40
   });
 
-  engine.syncState();
+  engine.syncState({ eagerStart: true });
   const worker1 = spawned[0];
   worker1.emitStdout({ event: 'init' });
   // Still warming up (warmed === false), so requests queue up
@@ -465,7 +469,7 @@ test('multi-pane concurrent suggest() requests do not drop each other across dis
     }
   });
 
-  engine.syncState();
+  engine.syncState({ eagerStart: true });
   const worker = spawned[0];
   worker.emitStdout({ event: 'init' });
 
@@ -767,7 +771,7 @@ class MockElement {
   }
 }
 
-function createPromptSuggestionsHarness({ modules = {}, historyObj = null } = {}) {
+function createPromptSuggestionsHarness({ modules = {}, historyObj = null, withRaf = true } = {}) {
   const part70Src = fs.readFileSync(
     path.join(ROOT_DIR, 'core', 'runtime', '70-prompt-suggestions.js'),
     'utf8'
@@ -978,14 +982,18 @@ function createPromptSuggestionsHarness({ modules = {}, historyObj = null } = {}
     clearTimeout(id) {
       timers.delete(id);
     },
-    requestAnimationFrame(fn) {
-      const id = nextRafId++;
-      rafs.set(id, fn);
-      return id;
-    },
-    cancelAnimationFrame(id) {
-      rafs.delete(id);
-    },
+    ...(withRaf
+      ? {
+          requestAnimationFrame(fn) {
+            const id = nextRafId++;
+            rafs.set(id, fn);
+            return id;
+          },
+          cancelAnimationFrame(id) {
+            rafs.delete(id);
+          }
+        }
+      : {}),
     IS_SWARM_PLUGIN_FRAME: false,
     ENABLED: true,
     MODULES: Object.assign({ promptSuggestions: true, i18n: true }, modules),
@@ -1129,6 +1137,26 @@ function createPromptSuggestionsHarness({ modules = {}, historyObj = null } = {}
     return textEl ? textEl.textContent : '';
   }
 
+  function finishGeneration(...targetPanes) {
+    const cancelBtns = targetPanes.map((p) => {
+      const btn = document.createElement('BUTTON');
+      btn.setAttribute('data-testid', 'input-cancel-button');
+      p.composer.appendChild(btn);
+      return { p, btn };
+    });
+    observers[0].trigger(
+      cancelBtns.map(({ p, btn }) => ({ type: 'childList', target: p.composer, addedNodes: [btn], removedNodes: [] }))
+    );
+    flushTimers({ maxDelay: 1000 });
+    for (const { p, btn } of cancelBtns) {
+      p.composer.removeChild(btn);
+    }
+    observers[0].trigger(
+      cancelBtns.map(({ p, btn }) => ({ type: 'childList', target: p.composer, addedNodes: [], removedNodes: [btn] }))
+    );
+    flushTimers({ maxDelay: 1000 });
+  }
+
   return {
     window: windowObj,
     document,
@@ -1142,6 +1170,7 @@ function createPromptSuggestionsHarness({ modules = {}, historyObj = null } = {}
     docListeners,
     winListeners,
     makePane,
+    finishGeneration,
     flushTimers,
     advanceTime,
     flushRafs,
@@ -1158,8 +1187,8 @@ test('frontend switching from Session A to already-ended Session B immediately h
   });
   h.body.appendChild(pane.view);
 
-  // Initial tick requests suggestion for Session A
-  h.flushTimers();
+  // Generating -> done triggers suggestion for Session A
+  h.finishGeneration(pane);
   assert.equal(h.requests.length, 1);
   assert.equal(h.requests[0].conversationId, 'conv-alpha');
   assert.match(h.requests[0].lastAssistant, /项目A/);
@@ -1180,19 +1209,25 @@ test('frontend switching from Session A to already-ended Session B immediately h
   pane.userEl.textContent = '帮我发布项目B的文档';
   pane.assistantEl.textContent = '项目B的文档已经发布完毕。';
 
-  // Even BEFORE debounced tick runs, MutationObserver immediately hides Session A's ghost text!
+  // Even BEFORE debounced tick runs, MutationObserver coalesced into next rAF hides Session A's ghost text!
   h.observers[0].trigger([{ type: 'attributes', attributeName: 'data-cascade-id', target: pane.view }]);
+  h.flushRafs();
   assert.equal(h.getVisibleOverlayText(pane.host), '', 'Session A overlay must vanish immediately upon switch');
   assert.equal(pane.host.getAttribute('data-ag-has-suggestion'), null);
 
-  // Pressing Tab while Session B is in-flight must NOT insert Session A's text
+  // Pressing Tab after switching to Session B must NOT insert Session A's text
   pane.editor.focus();
   const tabEv = h.document.dispatchEvent('keydown', { key: 'Tab' });
   assert.equal(tabEv.defaultPrevented, false);
   assert.equal(pane.editor.dispatchedEvents.length, 0);
 
-  // Debounced tick fires request for Session B; Session A overlay MUST still stay hidden while B is in-flight
-  h.flushTimers();
+  // Already-ended Session B does NOT auto-request when merely browsing history
+  h.flushTimers({ maxDelay: 1000 });
+  assert.equal(h.requests.length, 1, 'browsing already-ended Session B must not trigger new request');
+
+  // Once Session B finishes generating a new reply, it emits a request while keeping A hidden
+  pane.assistantEl.textContent = '项目B的文档已更新并发布完毕。';
+  h.finishGeneration(pane);
   assert.equal(h.requests.length, 2);
   assert.equal(h.requests[1].conversationId, 'conv-bravo');
   assert.match(h.requests[1].lastAssistant, /项目B/);
@@ -1225,7 +1260,7 @@ test('frontend late async callback for Session A is rejected even if Session B h
   });
   h.body.appendChild(pane.view);
 
-  h.flushTimers();
+  h.finishGeneration(pane);
   assert.equal(h.requests.length, 1);
   const reqIdA = h.requests[0].reqId;
 
@@ -1268,7 +1303,7 @@ test('frontend split-screen dual-pane and nested Side Question panes stay strict
   h.body.appendChild(leftPane.view);
   h.body.appendChild(rightPane.view);
 
-  h.flushTimers();
+  h.finishGeneration(leftPane, rightPane, sidePane);
   assert.equal(h.requests.length, 3, 'all 3 panes must emit independent requests');
 
   const reqLeft = h.requests.find((r) => r.conversationId === 'conv-left');
@@ -1302,6 +1337,7 @@ test('frontend split-screen dual-pane and nested Side Question panes stay strict
   sideCancelBtn.setAttribute('data-testid', 'input-cancel-button');
   sidePane.composer.appendChild(sideCancelBtn);
   h.observers[0].trigger([{ type: 'childList', target: sidePane.composer, addedNodes: [sideCancelBtn], removedNodes: [] }]);
+  h.flushRafs();
   assert.equal(h.getVisibleOverlayText(sidePane.host), '', 'generating side pane must hide its own overlay');
   assert.equal(
     h.getVisibleOverlayText(leftPane.host),
@@ -1326,7 +1362,7 @@ test('frontend cleanup disconnects observers, cancels timers/rAFs, and removes a
   const pane = h.makePane({
     cascadeId: 'conv-clean',
     userText: 'hi',
-    assistantText: 'done'
+    assistantText: 'Cleanup fixture reply ready.'
   });
   h.body.appendChild(pane.view);
 
@@ -1334,7 +1370,7 @@ test('frontend cleanup disconnects observers, cancels timers/rAFs, and removes a
   assert.equal(h.observers[0].disconnected, false);
   assert.ok(h.timers.size > 0, 'initial scan timer should be scheduled');
 
-  h.flushTimers();
+  h.finishGeneration(pane);
   h.window.__ag_on_prompt_suggestion(h.requests[0].reqId, { ok: true, suggestion: '继续下一步' });
   assert.equal(h.getVisibleOverlayText(pane.host), '继续下一步');
 
@@ -1408,8 +1444,8 @@ test('frontend fast-reconcile avoids layout thrash on idle mutations/typing and 
   pane.view.appendChild(pane.composer);
   h.body.appendChild(pane.view);
 
-  // 1) Initial tick extracts latest turn in O(1) from the tail without measuring any of the 50 historical nodes
-  h.flushTimers();
+  // 1) Generating -> done extracts latest turn in O(1) from the tail without measuring any of the 50 historical nodes
+  h.finishGeneration(pane);
   assert.equal(h.requests.length, 1);
   assert.equal(h.requests[0].lastAssistant, '最后一条助手回复');
   assert.equal(oldNodeRectReads, 0, 'reverse scan must not touch getBoundingClientRect on historical nodes');
@@ -1433,6 +1469,7 @@ test('frontend fast-reconcile avoids layout thrash on idle mutations/typing and 
   h.observers[0].trigger([
     { type: 'childList', target: editorParagraph, addedNodes: [], removedNodes: [] }
   ]);
+  assert.equal(h.rafs.size, 0, 'editor-only mutation must not schedule fast reconcile rAF');
   assert.equal(editorRectReads, 0, 'editor-only mutation must skip synchronous fast reconcile');
   assert.equal(tailRectReads, 0);
 
@@ -1441,11 +1478,13 @@ test('frontend fast-reconcile avoids layout thrash on idle mutations/typing and 
   h.observers[0].trigger([
     { type: 'attributes', attributeName: 'data-cascade-id', target: pane.view }
   ]);
+  h.flushRafs();
   assert.equal(h.getVisibleOverlayText(pane.host), '', 'scope change must still immediately hide overlay');
   assert.equal(tailRectReads, 0, 'scope change fast-clear must not scan messages');
 
-  // Switch back, deliver NONE (empty suggestion) so currentFingerprint is set with hidden overlay
-  h.flushTimers();
+  // Finish a new turn in conv-perf-2, deliver NONE (empty suggestion) so currentFingerprint is set with hidden overlay
+  pane.assistantEl.textContent = '第二个会话的新回复';
+  h.finishGeneration(pane);
   assert.equal(h.requests.length, 2);
   h.window.__ag_on_prompt_suggestion(h.requests[1].reqId, { ok: true, suggestion: '' });
   assert.equal(h.getVisibleOverlayText(pane.host), '');
@@ -1457,11 +1496,490 @@ test('frontend fast-reconcile avoids layout thrash on idle mutations/typing and 
   oldNodeRectReads = 0;
   h.observers[0].trigger([{ type: 'childList', target: h.body, addedNodes: [], removedNodes: [] }]);
   h.document.dispatchEvent('input');
+  assert.equal(h.rafs.size, 0, 'idle mutation after NONE must not schedule rAF');
   assert.equal(editorRectReads, 0, 'idle mutation/input after NONE must not trigger layout reads');
   assert.equal(tailRectReads, 0);
   assert.equal(oldNodeRectReads, 0);
 
   for (const fn of h.window.__ag_cleanup_fns) fn();
+});
+
+test('frontend transient empty container on mount or scope switch never false-triggers on historical hydration', () => {
+  const h = createPromptSuggestionsHarness();
+
+  // 1) Brand-new pane mounted empty before async React hydration renders historical turn
+  const pane = h.makePane({
+    cascadeId: 'conv-hist-async-1',
+    userText: '历史问题 1',
+    assistantText: ''
+  });
+  h.body.appendChild(pane.view);
+  h.flushTimers({ maxDelay: 1000 });
+  assert.equal(h.requests.length, 0);
+
+  pane.assistantEl.textContent = '历史回答 1 异步挂载完成。';
+  h.observers[0].trigger([{ type: 'childList', target: pane.view, addedNodes: [], removedNodes: [] }]);
+  h.flushTimers({ maxDelay: 1000 });
+  assert.equal(h.requests.length, 0, 'async hydration of newly mounted historical pane must not trigger');
+
+  // 2) Active Session A with visible suggestion switches via fast-reconcile to Session B transiently empty -> hydrates
+  pane.assistantEl.textContent = '会话 A 新回复已生成。';
+  h.finishGeneration(pane);
+  assert.equal(h.requests.length, 1);
+  h.window.__ag_on_prompt_suggestion(h.requests[0].reqId, { ok: true, completed: true, suggestion: '继续检查 A' });
+  assert.equal(h.getVisibleOverlayText(pane.host), '继续检查 A');
+
+  // Switch scope in-place and clear assistant content transiently (reconcileAllPanesFast runs first via pushState!)
+  pane.view.setAttribute('data-cascade-id', 'conv-hist-async-2');
+  pane.userEl.textContent = '历史问题 2';
+  pane.assistantEl.textContent = '';
+  h.history.pushState({}, '', '/c/conv-hist-async-2');
+  assert.equal(h.getVisibleOverlayText(pane.host), '', 'pushState fast-reconcile clears overlay immediately');
+
+  // Tick sees transient !turn in Session B -> must NOT leak Session A seenIdleFingerprint / armedFingerprint
+  h.flushTimers({ maxDelay: 1000 });
+  assert.equal(h.requests.length, 1);
+
+  // React hydrates Session B historical messages -> must NOT false-trigger!
+  pane.assistantEl.textContent = '历史回答 2 异步挂载完成。';
+  h.observers[0].trigger([{ type: 'childList', target: pane.view, addedNodes: [], removedNodes: [] }]);
+  h.flushTimers({ maxDelay: 1000 });
+  assert.equal(h.requests.length, 1, 'transient empty -> hydrated history after fast scope switch must not trigger');
+
+  // 3) Same-scope transient unmount returning the exact same turn must NOT re-trigger
+  pane.assistantEl.textContent = '';
+  h.observers[0].trigger([{ type: 'childList', target: pane.view, addedNodes: [], removedNodes: [] }]);
+  h.flushTimers({ maxDelay: 1000 });
+  pane.assistantEl.textContent = '历史回答 2 异步挂载完成。';
+  h.observers[0].trigger([{ type: 'childList', target: pane.view, addedNodes: [], removedNodes: [] }]);
+  h.flushTimers({ maxDelay: 1000 });
+  assert.equal(h.requests.length, 1, 'restoring identical fingerprint after transient empty must not trigger');
+
+  // 4) Real empty/new conversation: generating -> false (even if markdown mounts one tick later) DOES trigger
+  pane.view.setAttribute('data-cascade-id', 'conv-brand-new-3');
+  pane.userEl.textContent = '新会话问题';
+  pane.assistantEl.textContent = '';
+  h.history.pushState({}, '', '/c/conv-brand-new-3');
+  h.flushTimers({ maxDelay: 1000 });
+
+  const cancelBtn = h.document.createElement('BUTTON');
+  cancelBtn.setAttribute('data-testid', 'input-cancel-button');
+  pane.composer.appendChild(cancelBtn);
+  h.observers[0].trigger([{ type: 'childList', target: pane.composer, addedNodes: [cancelBtn], removedNodes: [] }]);
+  h.flushTimers({ maxDelay: 1000 });
+
+  // Cancel button unmounts slightly before [data-markdown-root] finishes rendering
+  pane.composer.removeChild(cancelBtn);
+  h.observers[0].trigger([{ type: 'childList', target: pane.composer, addedNodes: [], removedNodes: [cancelBtn] }]);
+  h.flushTimers({ maxDelay: 1000 });
+  assert.equal(h.requests.length, 1);
+
+  pane.assistantEl.textContent = '新会话第一条回复已渲染完成。';
+  h.observers[0].trigger([{ type: 'childList', target: pane.view, addedNodes: [], removedNodes: [] }]);
+  h.flushTimers({ maxDelay: 1000 });
+  assert.equal(h.requests.length, 2, 'first-turn reply after generating: true -> false must trigger');
+  assert.equal(h.requests[1].conversationId, 'conv-brand-new-3');
+
+  for (const fn of h.window.__ag_cleanup_fns) fn();
+});
+
+test('frontend tracks background generation completion per cascadeId (arm once, cancel skip, still-generating, unmount, 32-entry cap)', () => {
+  const h = createPromptSuggestionsHarness();
+  const pane = h.makePane({
+    cascadeId: 'conv-bg-alpha',
+    userText: '任务 A',
+    assistantText: '任务 A 第一轮已完成。'
+  });
+  h.body.appendChild(pane.view);
+  h.flushTimers({ maxDelay: 1000 });
+  assert.equal(h.requests.length, 0);
+
+  // Start generating in Session A (baseline = fpA1)
+  const cancelBtn = h.document.createElement('BUTTON');
+  cancelBtn.setAttribute('data-testid', 'input-cancel-button');
+  pane.composer.appendChild(cancelBtn);
+  h.observers[0].trigger([{ type: 'childList', target: pane.composer, addedNodes: [cancelBtn], removedNodes: [] }]);
+  h.flushTimers({ maxDelay: 1000 });
+
+  // Leave A for idle historical Session B while A keeps generating
+  pane.composer.removeChild(cancelBtn);
+  pane.view.setAttribute('data-cascade-id', 'conv-bg-bravo');
+  pane.userEl.textContent = '任务 B';
+  pane.assistantEl.textContent = '任务 B 是未访问过的历史会话。';
+  h.history.pushState({}, '', '/c/conv-bg-bravo');
+  h.flushTimers({ maxDelay: 1000 });
+  assert.equal(h.requests.length, 0, 'switching to unvisited historical B must not trigger');
+
+  // Return to A while A is STILL generating -> baseline fpA1 must be preserved!
+  pane.view.setAttribute('data-cascade-id', 'conv-bg-alpha');
+  pane.userEl.textContent = '任务 A';
+  pane.assistantEl.textContent = '任务 A 第一轮已完成。';
+  pane.composer.appendChild(cancelBtn);
+  h.history.pushState({}, '', '/c/conv-bg-alpha');
+  h.flushTimers({ maxDelay: 1000 });
+  assert.equal(h.requests.length, 0);
+
+  // Leave A again while still generating
+  pane.composer.removeChild(cancelBtn);
+  pane.view.setAttribute('data-cascade-id', 'conv-bg-bravo');
+  pane.assistantEl.textContent = '任务 B 是未访问过的历史会话。';
+  h.history.pushState({}, '', '/c/conv-bg-bravo');
+  h.flushTimers({ maxDelay: 1000 });
+
+  // Return to A after A finishes in background, WITH a transient empty frame before hydration!
+  pane.view.setAttribute('data-cascade-id', 'conv-bg-alpha');
+  pane.assistantEl.textContent = '';
+  h.history.pushState({}, '', '/c/conv-bg-alpha');
+  h.flushTimers({ maxDelay: 1000 });
+  assert.equal(h.requests.length, 0);
+
+  pane.assistantEl.textContent = '任务 A 后台第二轮已生成完毕。';
+  h.observers[0].trigger([{ type: 'childList', target: pane.view, addedNodes: [], removedNodes: [] }]);
+  h.flushTimers({ maxDelay: 1000 });
+  assert.equal(h.requests.length, 1, 'returning to A after background completion must arm once');
+  assert.equal(h.requests[0].conversationId, 'conv-bg-alpha');
+  h.window.__ag_on_prompt_suggestion(h.requests[0].reqId, { ok: true, completed: true, suggestion: '验证 A 的输出' });
+
+  // Switching A -> B -> A again without new generation must NOT re-arm A
+  pane.view.setAttribute('data-cascade-id', 'conv-bg-bravo');
+  pane.assistantEl.textContent = '任务 B 是未访问过的历史会话。';
+  h.history.pushState({}, '', '/c/conv-bg-bravo');
+  h.flushTimers({ maxDelay: 1000 });
+  pane.view.setAttribute('data-cascade-id', 'conv-bg-alpha');
+  pane.assistantEl.textContent = '任务 A 后台第二轮已生成完毕。';
+  h.history.pushState({}, '', '/c/conv-bg-alpha');
+  h.flushTimers({ maxDelay: 1000 });
+  assert.equal(h.requests.length, 1, 'background generation entry must be removed after arming once');
+
+  // Cancelled in background (exact same baseline fingerprint) -> must NOT arm and must delete entry
+  pane.composer.appendChild(cancelBtn);
+  h.observers[0].trigger([{ type: 'childList', target: pane.composer, addedNodes: [cancelBtn], removedNodes: [] }]);
+  h.flushTimers({ maxDelay: 1000 });
+  pane.composer.removeChild(cancelBtn);
+  pane.view.setAttribute('data-cascade-id', 'conv-bg-bravo');
+  h.history.pushState({}, '', '/c/conv-bg-bravo');
+  h.flushTimers({ maxDelay: 1000 });
+  pane.view.setAttribute('data-cascade-id', 'conv-bg-alpha');
+  pane.assistantEl.textContent = '任务 A 后台第二轮已生成完毕。';
+  h.history.pushState({}, '', '/c/conv-bg-alpha');
+  h.flushTimers({ maxDelay: 1000 });
+  assert.equal(h.requests.length, 1, 'background cancellation with unchanged fingerprint must not arm');
+
+  // Survives editor DOM unmount & remount for same cascadeId
+  pane.composer.appendChild(cancelBtn);
+  h.observers[0].trigger([{ type: 'childList', target: pane.composer, addedNodes: [cancelBtn], removedNodes: [] }]);
+  h.flushTimers({ maxDelay: 1000 });
+  h.body.removeChild(pane.view);
+  const remounted = h.makePane({
+    cascadeId: 'conv-bg-alpha',
+    userText: '任务 A',
+    assistantText: '任务 A 卸载重建后完成的新回复。'
+  });
+  h.body.appendChild(remounted.view);
+  h.observers[0].trigger([{ type: 'childList', target: h.body, addedNodes: [remounted.view], removedNodes: [] }]);
+  h.flushTimers({ maxDelay: 1000 });
+  assert.equal(h.requests.length, 2, 'background tracking must survive editor unmount/remount');
+
+  // Placeholder / empty cascadeId must NOT be tracked across switches
+  h.location.pathname = '/c/conversation';
+  remounted.view.setAttribute('data-cascade-id', 'conversation');
+  remounted.assistantEl.textContent = '占位会话旧回复。';
+  h.flushTimers({ maxDelay: 1000 });
+  const cancel2 = h.document.createElement('BUTTON');
+  cancel2.setAttribute('data-testid', 'input-cancel-button');
+  remounted.composer.appendChild(cancel2);
+  h.observers[0].trigger([{ type: 'childList', target: remounted.composer, addedNodes: [cancel2], removedNodes: [] }]);
+  h.flushTimers({ maxDelay: 1000 });
+  remounted.composer.removeChild(cancel2);
+  remounted.view.setAttribute('data-cascade-id', 'conv-bg-bravo');
+  h.history.pushState({}, '', '/c/conv-bg-bravo');
+  h.flushTimers({ maxDelay: 1000 });
+  remounted.view.setAttribute('data-cascade-id', 'conversation');
+  remounted.assistantEl.textContent = '占位会话新回复。';
+  h.history.pushState({}, '', '/c/conversation');
+  h.flushTimers({ maxDelay: 1000 });
+  assert.equal(h.requests.length, 2, 'empty/placeholder cascadeId must not be tracked in background map');
+
+  // Bounded 32-entry cap evicts oldest observed generating conversation
+  for (let i = 0; i < 33; i++) {
+    const cid = `conv-cap-${String(i).padStart(4, '0')}`;
+    remounted.view.setAttribute('data-cascade-id', cid);
+    remounted.assistantEl.textContent = `旧内容 ${i}`;
+    if (!cancel2.parentElement) remounted.composer.appendChild(cancel2);
+    h.history.pushState({}, '', `/c/${cid}`);
+    h.flushTimers({ maxDelay: 1000 });
+  }
+  remounted.composer.removeChild(cancel2);
+
+  // Oldest entry (0000) was evicted -> does NOT arm
+  remounted.view.setAttribute('data-cascade-id', 'conv-cap-0000');
+  remounted.assistantEl.textContent = '已淘汰会话的新回复。';
+  h.history.pushState({}, '', '/c/conv-cap-0000');
+  h.flushTimers({ maxDelay: 1000 });
+  assert.equal(h.requests.length, 2, 'oldest entry beyond 32-entry cap must be evicted');
+
+  // Entry 0001 (still within 32 most recent) -> DOES arm
+  remounted.view.setAttribute('data-cascade-id', 'conv-cap-0001');
+  remounted.assistantEl.textContent = '仍在容量内会话的新回复。';
+  h.history.pushState({}, '', '/c/conv-cap-0001');
+  h.flushTimers({ maxDelay: 1000 });
+  assert.equal(h.requests.length, 3, 'entry within 32-entry cap must arm on return');
+  assert.equal(h.requests[2].conversationId, 'conv-cap-0001');
+
+  for (const fn of h.window.__ag_cleanup_fns) fn();
+});
+
+test('frontend truncates long lastAssistant using 400-char head + ellipsis + 1000-char tail', () => {
+  const h = createPromptSuggestionsHarness();
+  const head = 'HEAD_CONCLUSION_' + 'A'.repeat(384); // exactly 400 chars
+  const middle = 'MIDDLE_BODY_' + 'M'.repeat(600);
+  const tail = 'B'.repeat(984) + '_TAIL_QUESTION_?'; // exactly 1000 chars
+  assert.equal(head.length, 400);
+  assert.equal(tail.length, 1000);
+
+  const pane = h.makePane({
+    cascadeId: 'conv-truncate-1',
+    userText: '请总结并给出下一步选项',
+    assistantText: head + middle + tail
+  });
+  h.body.appendChild(pane.view);
+  h.finishGeneration(pane);
+  assert.equal(h.requests.length, 1);
+  assert.equal(h.requests[0].lastAssistant, `${head}\n...\n${tail}`);
+  assert.equal(h.requests[0].lastAssistant.length, 1405);
+
+  // At or below 1400 chars -> preserved verbatim without ellipsis
+  const exact1400 = 'X'.repeat(1400);
+  pane.assistantEl.textContent = exact1400;
+  h.finishGeneration(pane);
+  assert.equal(h.requests.length, 2);
+  assert.equal(h.requests[1].lastAssistant, exact1400);
+
+  // Surrogate pairs (e.g. non-BMP emoji) straddling index 400 or -1000 must not emit unpaired surrogates
+  const headStraddle = 'A'.repeat(399) + '🚀'; // high at 399, low at 400
+  const tailStraddle = '🎉' + 'B'.repeat(999); // high at len-1001, low at len-1000
+  pane.assistantEl.textContent = headStraddle + 'M'.repeat(200) + tailStraddle;
+  h.finishGeneration(pane);
+  assert.equal(h.requests.length, 3);
+  const truncatedEmoji = h.requests[2].lastAssistant;
+  assert.equal(truncatedEmoji, `${'A'.repeat(399)}\n...\n${'B'.repeat(999)}`);
+  assert.equal(truncatedEmoji.isWellFormed(), true, 'truncated text must contain no unpaired UTF-16 surrogates');
+
+  // Complete surrogate pairs just inside the 400 / -1000 boundaries are kept intact
+  const headExactPair = 'A'.repeat(398) + '🚀'; // high at 398, low at 399
+  const tailExactPair = '🎉' + 'C'.repeat(998); // high at len-1000, low at len-999 (distinct tail for fingerprint)
+  pane.assistantEl.textContent = headExactPair + 'M'.repeat(200) + tailExactPair;
+  h.finishGeneration(pane);
+  assert.equal(h.requests.length, 4);
+  assert.equal(h.requests[3].lastAssistant, `${headExactPair}\n...\n${tailExactPair}`);
+  assert.equal(h.requests[3].lastAssistant.isWellFormed(), true);
+
+  for (const fn of h.window.__ag_cleanup_fns) fn();
+});
+
+test('frontend isolates backgroundGenerating by pane scopeKey when main and side panes share a cascadeId', () => {
+  const h = createPromptSuggestionsHarness();
+  const sharedCid = 'conv-shared-9999';
+  const mainPane = h.makePane({
+    cascadeId: sharedCid,
+    userText: '主会话问题',
+    assistantText: '主会话初始回复已完成。'
+  });
+  const sidePane = h.makePane({
+    cascadeId: sharedCid,
+    isSide: true,
+    userText: '旁路问题',
+    assistantText: '旁路历史回复已完成。'
+  });
+  mainPane.view.appendChild(sidePane.view);
+  h.body.appendChild(mainPane.view);
+  h.flushTimers({ maxDelay: 1000 });
+  assert.equal(h.requests.length, 0);
+
+  // Main pane starts generating while side pane with same cascadeId stays idle
+  const mainCancel = h.document.createElement('BUTTON');
+  mainCancel.setAttribute('data-testid', 'input-cancel-button');
+  mainPane.composer.appendChild(mainCancel);
+  h.observers[0].trigger([{ type: 'childList', target: mainPane.composer, addedNodes: [mainCancel], removedNodes: [] }]);
+  h.flushTimers({ maxDelay: 1000 });
+  assert.equal(h.requests.length, 0, 'idle side pane sharing cascadeId must NOT false-arm or steal main pane bg entry');
+
+  // Switch main pane away while generating, then return after main finishes -> main still arms from its preserved entry
+  mainPane.composer.removeChild(mainCancel);
+  mainPane.view.setAttribute('data-cascade-id', 'conv-other-8888');
+  mainPane.assistantEl.textContent = '其他历史会话内容。';
+  h.history.pushState({}, '', '/c/conv-other-8888');
+  h.flushTimers({ maxDelay: 1000 });
+  assert.equal(h.requests.length, 0);
+
+  mainPane.view.setAttribute('data-cascade-id', sharedCid);
+  mainPane.assistantEl.textContent = '主会话后台新回复已完成。';
+  h.history.pushState({}, '', `/c/${sharedCid}`);
+  h.flushTimers({ maxDelay: 1000 });
+  assert.equal(h.requests.length, 1, 'main pane background entry must remain intact and arm on return');
+  assert.match(h.requests[0].lastAssistant, /主会话后台新回复/);
+
+  for (const fn of h.window.__ag_cleanup_fns) fn();
+});
+
+test('frontend extractLatestTurn skips nested [data-markdown-root] and markdown-code-block-preview nodes', () => {
+  const h = createPromptSuggestionsHarness();
+  const pane = h.makePane({
+    cascadeId: 'conv-nested-md-1',
+    userText: '展示一个 Markdown 示例',
+    assistantText: '开头结论：已生成示例。结尾追问：需要导出文件吗？'
+  });
+
+  // 1) Nested [data-markdown-root] inside [data-testid="markdown-code-block-preview"] (matches live Antigravity 2.38.0 DOM)
+  const previewWrap = h.document.createElement('DIV');
+  previewWrap.setAttribute('data-testid', 'markdown-code-block-preview');
+  const innerPreviewMd = h.document.createElement('DIV');
+  innerPreviewMd.setAttribute('data-markdown-root', '');
+  innerPreviewMd.textContent = '仅代码块预览内部内容';
+  previewWrap.appendChild(innerPreviewMd);
+  pane.assistantEl.appendChild(previewWrap);
+
+  // 2) Generic nested [data-markdown-root] without preview wrapper
+  const genericNestedMd = h.document.createElement('DIV');
+  genericNestedMd.setAttribute('data-markdown-root', '');
+  genericNestedMd.textContent = '其他嵌套 markdown 节点';
+  pane.assistantEl.appendChild(genericNestedMd);
+
+  // 3) Standalone [data-testid="markdown-code-block-preview"] trailing after outer assistant message
+  const standalonePreview = h.document.createElement('DIV');
+  standalonePreview.setAttribute('data-testid', 'markdown-code-block-preview');
+  const standalonePreviewMd = h.document.createElement('DIV');
+  standalonePreviewMd.setAttribute('data-markdown-root', '');
+  standalonePreviewMd.textContent = '独立预览卡片内容';
+  standalonePreview.appendChild(standalonePreviewMd);
+  pane.view.removeChild(pane.composer);
+  pane.view.appendChild(standalonePreview);
+  pane.view.appendChild(pane.composer);
+
+  h.body.appendChild(pane.view);
+  h.finishGeneration(pane);
+  assert.equal(h.requests.length, 1);
+  assert.equal(
+    h.requests[0].lastAssistant,
+    '开头结论：已生成示例。结尾追问：需要导出文件吗？',
+    'must pick outer assistant [data-markdown-root] instead of nested or code-block-preview nodes'
+  );
+
+  for (const fn of h.window.__ag_cleanup_fns) fn();
+});
+
+test('frontend conservative local prefilter skips trivial acknowledgments/emoji but keeps short questions and choices', () => {
+  const h = createPromptSuggestionsHarness();
+  const pane = h.makePane({
+    cascadeId: 'conv-prefilter-1',
+    userText: '继续',
+    assistantText: '初始化'
+  });
+  h.body.appendChild(pane.view);
+  h.flushTimers({ maxDelay: 1000 });
+
+  const trivialSamples = [
+    'OK',
+    'OK!',
+    'Okay.',
+    'Done',
+    'Done.',
+    'Sure!',
+    '好的',
+    '好的。',
+    '收到 ✅',
+    '明白',
+    '完成',
+    '已完成。',
+    '👍',
+    '❤️',
+    '...',
+    '---'
+  ];
+  for (const text of trivialSamples) {
+    pane.assistantEl.textContent = text;
+    h.finishGeneration(pane);
+  }
+  assert.equal(h.requests.length, 0, 'trivial acknowledgments/punctuation/emoji must not emit suggestion requests');
+
+  const keepSamples = ['要推送吗？', 'A 还是 B？', 'Continue?', 'OK?', '好的，全部搞定了。', '选 A 还是 B'];
+  for (const text of keepSamples) {
+    pane.assistantEl.textContent = text;
+    h.finishGeneration(pane);
+  }
+  assert.deepEqual(
+    h.requests.map((r) => r.lastAssistant),
+    keepSamples,
+    'short questions, choices, and substantive replies must never be prefiltered'
+  );
+
+  for (const fn of h.window.__ag_cleanup_fns) fn();
+});
+
+test('frontend coalesces MutationObserver fast-reconcile into single rAF, keeps focusin/navigation immediate, and handles missing rAF', () => {
+  const h = createPromptSuggestionsHarness();
+  const pane = h.makePane({
+    cascadeId: 'conv-raf-1',
+    userText: '检查节流',
+    assistantText: '节流测试回复已就绪。'
+  });
+  h.body.appendChild(pane.view);
+  h.finishGeneration(pane);
+  h.window.__ag_on_prompt_suggestion(h.requests[0].reqId, { ok: true, completed: true, suggestion: '运行性能测试' });
+  assert.equal(h.getVisibleOverlayText(pane.host), '运行性能测试');
+
+  let editorRectReads = 0;
+  const origEditorRect = pane.editor.getBoundingClientRect.bind(pane.editor);
+  pane.editor.getBoundingClientRect = () => {
+    editorRectReads += 1;
+    return origEditorRect();
+  };
+
+  // Burst of 10 non-editor mutations coalesces into 1 pending rAF with 0 synchronous layout reads
+  for (let i = 0; i < 10; i++) {
+    h.observers[0].trigger([{ type: 'childList', target: pane.view, addedNodes: [], removedNodes: [] }]);
+  }
+  assert.equal(h.rafs.size, 1, 'burst of MutationObserver callbacks must coalesce into 1 rAF');
+  assert.equal(editorRectReads, 0, 'MutationObserver fast-reconcile must wait for rAF');
+
+  h.flushRafs();
+  assert.equal(h.rafs.size, 0);
+  assert.equal(editorRectReads, 1, 'coalesced rAF must execute reconcileAllPanesFast exactly once');
+
+  // Pending fast-reconcile rAF is cancelled on cleanup
+  h.observers[0].trigger([{ type: 'childList', target: pane.view, addedNodes: [], removedNodes: [] }]);
+  assert.equal(h.rafs.size, 1);
+
+  // onFocusIn reconciles immediately (cancelling pending rAF) without waiting a frame
+  pane.view.setAttribute('data-cascade-id', 'conv-raf-2');
+  h.document.dispatchEvent('focusin');
+  assert.equal(h.rafs.size, 0, 'immediate reconcile must cancel redundant queued rAF');
+  assert.equal(h.getVisibleOverlayText(pane.host), '', 'focusin must clear stale overlay immediately');
+
+  // Re-arm and verify cleanup cancels queued fast-reconcile rAF
+  pane.assistantEl.textContent = '第二个回复已就绪。';
+  h.finishGeneration(pane);
+  h.window.__ag_on_prompt_suggestion(h.requests[1].reqId, { ok: true, completed: true, suggestion: '继续下一步' });
+  h.observers[0].trigger([{ type: 'childList', target: pane.view, addedNodes: [], removedNodes: [] }]);
+  assert.equal(h.rafs.size, 1);
+  for (const fn of h.window.__ag_cleanup_fns) fn();
+  assert.equal(h.rafs.size, 0, 'cleanup must cancel pending fast-reconcile rAF');
+
+  // Environment without requestAnimationFrame falls back synchronously without error
+  const hNoRaf = createPromptSuggestionsHarness({ withRaf: false });
+  const paneNoRaf = hNoRaf.makePane({
+    cascadeId: 'conv-noraf-1',
+    userText: '无 rAF 环境',
+    assistantText: '无 rAF 测试回复已就绪。'
+  });
+  hNoRaf.body.appendChild(paneNoRaf.view);
+  hNoRaf.finishGeneration(paneNoRaf);
+  hNoRaf.window.__ag_on_prompt_suggestion(hNoRaf.requests[0].reqId, { ok: true, completed: true, suggestion: '下一步操作' });
+  assert.equal(hNoRaf.getVisibleOverlayText(paneNoRaf.host), '下一步操作');
+  paneNoRaf.view.setAttribute('data-cascade-id', 'conv-noraf-2');
+  hNoRaf.observers[0].trigger([{ type: 'attributes', attributeName: 'data-cascade-id', target: paneNoRaf.view }]);
+  assert.equal(hNoRaf.getVisibleOverlayText(paneNoRaf.host), '', 'without rAF, fast-reconcile runs synchronously');
+  for (const fn of hNoRaf.window.__ag_cleanup_fns) fn();
 });
 
 // =============================================================================
@@ -1501,7 +2019,7 @@ test('16-B backend: suggestWithMeta returns completed boolean accurately across 
     turnTimeoutMs: 40
   });
 
-  engine.syncState();
+  engine.syncState({ eagerStart: true });
   const worker = spawned[0];
   worker.emitStdout({ event: 'init' });
 
@@ -1612,7 +2130,7 @@ test('16-E backend: turn-limit rotation preserves queued requests for replacemen
     maxTurnsPerWorker: 1
   });
 
-  engine.syncState();
+  engine.syncState({ eagerStart: true });
   const workerA = spawned[0];
   workerA.emitStdout({ event: 'init' });
   workerA.emitStdout({ event: 'result', result: { response: 'OK' } });
@@ -1703,7 +2221,7 @@ test('16-A frontend: rejects "conversation" placeholder cascadeId and resolves r
   };
   h.body.appendChild(pane.view);
 
-  h.flushTimers({ maxDelay: 1000 });
+  h.finishGeneration(pane);
   assert.equal(h.requests.length, 1);
   assert.equal(
     h.requests[0].conversationId,
@@ -1712,12 +2230,11 @@ test('16-A frontend: rejects "conversation" placeholder cascadeId and resolves r
   );
 
   // Without Fiber and with placeholder in both DOM & route, must NOT emit literal "conversation"
+  h.window.__ag_on_prompt_suggestion(h.requests[0].reqId, { ok: true, completed: true, suggestion: '' });
   delete pane.editor['__reactFiber$test'];
   pane.view.setAttribute('data-cascade-id', 'CONVERSATION');
   pane.assistantEl.textContent = '二次配置检查通过。';
-  h.window.__ag_on_prompt_suggestion(h.requests[0].reqId, { ok: true, completed: true, suggestion: '' });
-  h.observers[0].trigger([{ type: 'childList', target: pane.view, addedNodes: [], removedNodes: [] }]);
-  h.flushTimers({ maxDelay: 1000 });
+  h.finishGeneration(pane);
   assert.equal(h.requests.length, 2);
   assert.notEqual(h.requests[1].conversationId.toLowerCase(), 'conversation');
   assert.ok(h.requests[1].conversationId.startsWith('main:'), 'unbound placeholder should fall back to scoped hash');
@@ -1740,8 +2257,7 @@ test('16-A frontend: rejects "conversation" placeholder cascadeId and resolves r
   };
   pane.view.appendChild(sidePane.view);
   h.window.__ag_on_prompt_suggestion(h.requests[1].reqId, { ok: true, completed: true, suggestion: '' });
-  h.observers[0].trigger([{ type: 'childList', target: pane.view, addedNodes: [sidePane.view], removedNodes: [] }]);
-  h.flushTimers({ maxDelay: 1000 });
+  h.finishGeneration(sidePane);
   const sideReq = h.requests.find((r) => /旁路回复/.test(r.lastAssistant));
   assert.ok(sideReq);
   assert.notEqual(sideReq.conversationId, realUuid, 'side pane fiber traversal must not cross outside side container');
@@ -1759,8 +2275,8 @@ test('16-B frontend: completed=false or ok=false never locks currentFingerprint,
   });
   h.body.appendChild(pane.view);
 
-  // 1) Initial request
-  h.flushTimers({ maxDelay: 1000 });
+  // 1) Initial request after generation finishes
+  h.finishGeneration(pane);
   assert.equal(h.requests.length, 1);
 
   // Daemon reports incomplete (e.g. warmup/dropped/timeout)
@@ -1802,8 +2318,7 @@ test('16-B frontend: completed=false or ok=false never locks currentFingerprint,
 
   // Genuine NONE (completed: true, suggestion: '') DOES lock currentFingerprint (no re-request)
   pane.assistantEl.textContent = '好的，全部搞定了。';
-  h.observers[0].trigger([{ type: 'childList', target: pane.view, addedNodes: [], removedNodes: [] }]);
-  h.advanceTime(500);
+  h.finishGeneration(pane);
   assert.equal(h.requests.length, 4);
   h.window.__ag_on_prompt_suggestion(h.requests[3].reqId, {
     ok: true,
@@ -1818,7 +2333,7 @@ test('16-B frontend: completed=false or ok=false never locks currentFingerprint,
   for (const fn of h.window.__ag_cleanup_fns) fn();
 });
 
-test('16-C frontend: 35s inflight timeout clears dropped CDP request so pane is never permanently locked', () => {
+test('16-C frontend: 90s inflight timeout covers 75s cold warmup and clears dropped CDP request so pane is never permanently locked', () => {
   const h = createPromptSuggestionsHarness();
   const pane = h.makePane({
     cascadeId: 'conv-timeout-16c',
@@ -1827,17 +2342,19 @@ test('16-C frontend: 35s inflight timeout clears dropped CDP request so pane is 
   });
   h.body.appendChild(pane.view);
 
-  h.flushTimers({ maxDelay: 1000 });
+  h.finishGeneration(pane);
   assert.equal(h.requests.length, 1);
-  assert.equal(h.timers.size, 1, '35s inflight watchdog timer should be active');
+  assert.equal(h.timers.size, 1, '90s inflight watchdog timer should be active');
 
-  // While still in-flight before 35s, ticks do not send duplicate request
+  // While still in-flight at 75s (during cold agy warmup), ticks do NOT drop or duplicate request
+  h.advanceTime(75000);
+  assert.equal(h.timers.size, 1, 'must not expire before 75s backend warmup finishes');
   h.observers[0].trigger([{ type: 'childList', target: pane.view, addedNodes: [], removedNodes: [] }]);
   h.advanceTime(1000);
   assert.equal(h.requests.length, 1);
 
-  // Advance past 35s with NO response -> watchdog clears inflightReqId & inflightFingerprint
-  h.advanceTime(35000);
+  // Advance past 90s total with NO response -> watchdog clears inflightReqId & inflightFingerprint
+  h.advanceTime(15000);
   assert.equal(h.timers.size, 0, 'inflight timer should have fired and cleared itself');
 
   // Because inflightReqId is cleared and no overlay is visible, needsFastReconcile() is false -> 0 sync layout reads on idle mutation
@@ -1852,7 +2369,7 @@ test('16-C frontend: 35s inflight timeout clears dropped CDP request so pane is 
 
   // Debounced tick after timeout cleanly retries the request and renders response
   h.advanceTime(500);
-  assert.equal(h.requests.length, 2, 'dropped request must be retried on next tick after 35s timeout');
+  assert.equal(h.requests.length, 2, 'dropped request must be retried on next tick after 90s timeout');
   h.window.__ag_on_prompt_suggestion(h.requests[1].reqId, {
     ok: true,
     completed: true,
@@ -1873,7 +2390,7 @@ test('16-D frontend: history.pushState/replaceState triggers ag-route-change and
   });
   h.body.appendChild(pane.view);
 
-  h.flushTimers({ maxDelay: 1000 });
+  h.finishGeneration(pane);
   assert.equal(h.requests.length, 1);
   assert.equal(h.requests[0].conversationId, 'conv-alpha');
 
@@ -1892,8 +2409,11 @@ test('16-D frontend: history.pushState/replaceState triggers ag-route-change and
   // Overlay from conv-alpha must vanish IMMEDIATELY on pushState!
   assert.equal(h.getVisibleOverlayText(pane.host), '', 'history.pushState must immediately clear stale overlay');
 
-  // Scheduled tick requests suggestion for conv-bravo
+  // Already-ended conv-bravo does not fire request on mere navigation; finishing a new reply in conv-bravo does
   h.advanceTime(200);
+  assert.equal(h.requests.length, 1);
+  pane.assistantEl.textContent = '项目B最新构建已通过。';
+  h.finishGeneration(pane);
   assert.equal(h.requests.length, 2);
   assert.equal(h.requests[1].conversationId, 'conv-bravo');
 
@@ -1922,7 +2442,7 @@ test('16-F frontend: subagent-tab-composer is isolated as subagent pane and neve
   mainPane.view.appendChild(subagentPane.view);
   h.body.appendChild(mainPane.view);
 
-  h.flushTimers({ maxDelay: 1000 });
+  h.finishGeneration(mainPane, subagentPane);
   assert.equal(h.requests.length, 2, 'main pane and subagent pane must emit independent requests');
 
   const mainReq = h.requests.find((r) => r.conversationId === 'main-conv-1111');
@@ -1943,6 +2463,7 @@ test('16-F frontend: subagent-tab-composer is isolated as subagent pane and neve
   subCancel.setAttribute('data-testid', 'input-cancel-button');
   subagentPane.composer.appendChild(subCancel);
   h.observers[0].trigger([{ type: 'childList', target: subagentPane.composer, addedNodes: [subCancel], removedNodes: [] }]);
+  h.flushRafs();
   assert.equal(h.getVisibleOverlayText(subagentPane.host), '');
   assert.equal(h.getVisibleOverlayText(mainPane.host), '合并主分支改动');
 
@@ -1955,10 +2476,10 @@ test('bilingual kbd.title switches between Chinese and English based on MODULES.
   const paneZh = hZh.makePane({
     cascadeId: 'conv-i18n-zh',
     userText: '你好',
-    assistantText: '已完成。'
+    assistantText: '配置更新已完成。'
   });
   hZh.body.appendChild(paneZh.view);
-  hZh.flushTimers({ maxDelay: 1000 });
+  hZh.finishGeneration(paneZh);
   hZh.window.__ag_on_prompt_suggestion(hZh.requests[0].reqId, { ok: true, completed: true, suggestion: '下一步' });
   const kbdZh = paneZh.host.querySelector('.ag-prompt-ghost-kbd');
   assert.ok(kbdZh);
@@ -1970,13 +2491,695 @@ test('bilingual kbd.title switches between Chinese and English based on MODULES.
   const paneEn = hEn.makePane({
     cascadeId: 'conv-i18n-en',
     userText: 'hello',
-    assistantText: 'Done.'
+    assistantText: 'Configuration update finished.'
   });
   hEn.body.appendChild(paneEn.view);
-  hEn.flushTimers({ maxDelay: 1000 });
+  hEn.finishGeneration(paneEn);
   hEn.window.__ag_on_prompt_suggestion(hEn.requests[0].reqId, { ok: true, completed: true, suggestion: 'Run tests' });
   const kbdEn = paneEn.host.querySelector('.ag-prompt-ghost-kbd');
   assert.ok(kbdEn);
   assert.equal(kbdEn.title, 'Press Tab or → to accept suggestion');
   for (const fn of hEn.window.__ag_cleanup_fns) fn();
+});
+
+test('Issue #36: agy missing-bin negative cache respects short TTL, bypasses on explicit refresh, and clears positive cache on ENOENT', async () => {
+  let fakeNow = 1000;
+  let installedBin = '';
+  let resolveCalls = 0;
+  const spawned = [];
+  let execErr = null;
+  const engine = createPromptSuggestionEngine({
+    getConfig: () => ({ enabled: true, modules: { promptSuggestions: true }, promptSuggestionModel: 'gemini-3.8-flash-low' }),
+    resolveBin: () => {
+      resolveCalls += 1;
+      return installedBin;
+    },
+    spawnImpl: (bin, args) => {
+      const child = createMockChild(bin, args);
+      spawned.push(child);
+      return child;
+    },
+    execFileImpl: async () => {
+      if (execErr) throw execErr;
+      return { stdout: 'gemini-3.8-flash-low\tGemini 3.8 Flash (Low)\n' };
+    },
+    missingBinTtlMs: 10000,
+    now: () => fakeNow
+  });
+
+  // 1. Daemon starts before agy is installed -> cached missing within TTL (no repeated spawnSync on 2.5s polls)
+  assert.equal(engine.getStatus().available, false);
+  assert.equal(resolveCalls, 1);
+  fakeNow += 2500;
+  engine.syncState();
+  assert.equal(resolveCalls, 1, 'Background syncState within negative TTL must not re-probe');
+  assert.equal(spawned.length, 0);
+
+  // 2. User installs agy -> explicit refreshBin/getStatus({ refresh: true }) detects immediately without waiting for TTL
+  installedBin = '/opt/homebrew/bin/agy';
+  fakeNow += 500;
+  assert.equal(engine.getStatus({ refresh: true }).available, true);
+  assert.equal(resolveCalls, 2);
+
+  // 3. Re-test automatic TTL expiry when agy appears later during background syncState()
+  installedBin = '';
+  assert.equal(engine.getStatus({ refresh: true }).available, false);
+  assert.equal(resolveCalls, 3);
+  installedBin = '/opt/homebrew/bin/agy';
+  fakeNow += 10000;
+  engine.syncState({ eagerStart: true });
+  assert.equal(resolveCalls, 4, 'Negative cache must expire automatically after missingBinTtlMs');
+  assert.equal(spawned.length, 1);
+  engine.stop();
+  spawned[0].finishExit(0, 'SIGTERM');
+
+  // 4. Positive cache invalidates when listModels hits ENOENT (agy uninstalled while daemon running)
+  installedBin = '';
+  execErr = Object.assign(new Error('spawn /opt/homebrew/bin/agy ENOENT'), { code: 'ENOENT' });
+  const mRes = await engine.listModels({ force: false });
+  assert.equal(mRes.available, false);
+  assert.equal(engine.getStatus().available, false);
+});
+
+test('Issue #36: __agGetSettingsState re-probes missing agy and reads agyStatus after listModels', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-agy-status-36-'));
+  const portFile = path.join(tmpDir, 'DevToolsActivePort');
+  let targetList = [];
+  const server = http.createServer((req, res) => {
+    if (req.url === '/json/list' || req.url === '/json') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(targetList));
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const port = server.address().port;
+  fs.writeFileSync(portFile, `${port}\n/devtools/browser/test\n`, 'utf8');
+  targetList = [
+    {
+      id: 'HOST_SETTINGS_36',
+      type: 'page',
+      title: 'Antigravity',
+      url: `https://127.0.0.1:${port}/c/test`,
+      webSocketDebuggerUrl: `ws://127.0.0.1:${port}/devtools/page/HOST_SETTINGS_36`
+    }
+  ];
+
+  const OrigWebSocket = globalThis.WebSocket;
+  let activeWs = null;
+  const settingsReplies = [];
+  class MockWebSocket extends EventTarget {
+    static OPEN = 1;
+    constructor() {
+      super();
+      this.readyState = 1;
+      activeWs = this;
+      queueMicrotask(() => this.dispatchEvent(new Event('open')));
+    }
+    send(raw) {
+      const msg = JSON.parse(raw);
+      if (msg.method === 'Runtime.evaluate') {
+        const expr = String(msg.params?.expression || '');
+        if (expr.includes('__isHost')) {
+          queueMicrotask(() => {
+            this.dispatchEvent(
+              new MessageEvent('message', {
+                data: JSON.stringify({
+                  id: msg.id,
+                  result: { result: { value: { __isHost: true, hasSidebar: true, hasInput: true } } }
+                })
+              })
+            );
+          });
+          return;
+        }
+        const m = expr.match(/window\.__ag_on_settings_state\("([^"]+)",\s*(\{[\s\S]*\})\);/);
+        if (m) {
+          settingsReplies.push({ reqId: m[1], payload: JSON.parse(m[2]) });
+        }
+      }
+      queueMicrotask(() => {
+        this.dispatchEvent(
+          new MessageEvent('message', { data: JSON.stringify({ id: msg.id, result: { result: { value: true } } }) })
+        );
+      });
+    }
+    close() {
+      this.readyState = 3;
+    }
+  }
+  globalThis.WebSocket = MockWebSocket;
+
+  let manager = null;
+  try {
+    let installedBin = '';
+    let resolveCalls = 0;
+    const callOrder = [];
+    const engine = createPromptSuggestionEngine({
+      getConfig: () => ({ enabled: true, modules: { promptSuggestions: false }, promptSuggestionModel: 'gemini-3.8-flash-low' }),
+      resolveBin: () => {
+        resolveCalls += 1;
+        return installedBin;
+      },
+      execFileImpl: async () => ({ stdout: 'gemini-3.8-flash-low\tGemini 3.8 Flash (Low)\n' }),
+      missingBinTtlMs: 60000
+    });
+    const trackedSuggester = {
+      ...engine,
+      getStatus(opts) {
+        callOrder.push(`getStatus:${Boolean(opts?.refresh)}`);
+        return engine.getStatus(opts);
+      },
+      async listModels(opts) {
+        callOrder.push(`listModels:${Boolean(opts?.force)}`);
+        return await engine.listModels(opts);
+      }
+    };
+
+    // Prime negative cache BEFORE agy is installed
+    assert.equal(engine.getStatus().available, false);
+    assert.equal(resolveCalls, 1);
+
+    const activeConfig = {
+      enabled: true,
+      channel: 'stable',
+      preset: 'codex-pure-white',
+      allowedOrigins: ['https://127.0.0.1'],
+      modules: { theme: true, i18n: false, metrics: false, promptSuggestions: false },
+      endpoints: [
+        {
+          channel: 'stable',
+          portFile,
+          lsLogFile: path.join(tmpDir, 'ls.log'),
+          fallbackPort: 0,
+          channelInstalled: true,
+          conversationsDir: path.join(tmpDir, 'conversations')
+        }
+      ]
+    };
+    manager = createCdpManager({
+      bundleCtrl: {
+        rebuildBundleIfNeeded: () => false,
+        getState: () => ({ activeConfig, cachedInjectScript: 'void 0;', cachedPatchVersion: '1.5.2-test' })
+      },
+      metricsReader: null,
+      promptSuggester: trackedSuggester,
+      hasSqlite: () => false,
+      runOnce: false
+    });
+    await manager.sync();
+    assert.ok(activeWs);
+
+    // User installs agy, then clicks refresh models -> single re-probe, listModels runs BEFORE final getStatus, agyStatus.available === true on FIRST reply!
+    installedBin = '/opt/homebrew/bin/agy';
+    callOrder.length = 0;
+    activeWs.dispatchEvent(
+      new MessageEvent('message', {
+        data: JSON.stringify({
+          method: 'Runtime.bindingCalled',
+          params: {
+            name: '__agGetSettingsState',
+            payload: JSON.stringify({ reqId: 'r-refresh', includeModels: true, refreshModels: true })
+          }
+        })
+      })
+    );
+    for (let i = 0; i < 40 && settingsReplies.length === 0; i++) {
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    assert.equal(settingsReplies.length, 1);
+    assert.equal(settingsReplies[0].payload.agyStatus.available, true);
+    assert.equal(settingsReplies[0].payload.modelsInfo.available, true);
+    assert.equal(resolveCalls, 2, 'refreshModels: true must probe resolveBin only once');
+    assert.deepEqual(callOrder, ['listModels:true', 'getStatus:false']);
+
+    // Re-prime negative cache, install agy, then open Settings normally (refreshModels: false) -> still detects immediately on first open!
+    installedBin = '';
+    assert.equal(engine.getStatus({ refresh: true }).available, false);
+    installedBin = '/opt/homebrew/bin/agy';
+    settingsReplies.length = 0;
+    activeWs.dispatchEvent(
+      new MessageEvent('message', {
+        data: JSON.stringify({
+          method: 'Runtime.bindingCalled',
+          params: {
+            name: '__agGetSettingsState',
+            payload: JSON.stringify({ reqId: 'r-open', includeModels: true, refreshModels: false })
+          }
+        })
+      })
+    );
+    for (let i = 0; i < 40 && settingsReplies.length === 0; i++) {
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    assert.equal(settingsReplies.length, 1);
+    assert.equal(settingsReplies[0].payload.agyStatus.available, true);
+    assert.equal(settingsReplies[0].payload.modelsInfo.available, true);
+  } finally {
+    if (manager) manager.closeAll();
+    globalThis.WebSocket = OrigWebSocket;
+    server.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('resolveAgyCliBinary detects Windows %LOCALAPPDATA%\\agy\\bin default installer path (.exe and .cmd)', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-win-agy-'));
+  try {
+    const fakeHome = path.join(tmpDir, 'home');
+    const fakeLocalAppData = path.join(tmpDir, 'AppDataLocal');
+    const agyBinDir = path.join(fakeLocalAppData, 'agy', 'bin');
+    fs.mkdirSync(agyBinDir, { recursive: true });
+    fs.mkdirSync(fakeHome, { recursive: true });
+
+    const cmdPath = path.join(agyBinDir, 'agy.cmd');
+    fs.writeFileSync(cmdPath, '@echo off\r\n', 'utf8');
+    assert.equal(
+      resolveAgyCliBinary({ platform: 'win32', env: { LOCALAPPDATA: fakeLocalAppData }, homedir: fakeHome }),
+      cmdPath
+    );
+
+    const exePath = path.join(agyBinDir, 'agy.exe');
+    fs.writeFileSync(exePath, 'MZ', 'utf8');
+    assert.equal(
+      resolveAgyCliBinary({ platform: 'win32', env: { LOCALAPPDATA: fakeLocalAppData }, homedir: fakeHome }),
+      exePath,
+      '.exe should take precedence over .cmd inside %LOCALAPPDATA%\\agy\\bin'
+    );
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('__agGetSettingsState auto-syncs worker when agy becomes available while promptSuggestions is already enabled', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-agy-resync-'));
+  const portFile = path.join(tmpDir, 'DevToolsActivePort');
+  const server = http.createServer((req, res) => {
+    if (req.url === '/json/list') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify([
+          {
+            id: 'HOST_PAGE_RESYNC',
+            type: 'page',
+            title: 'Antigravity',
+            url: 'https://127.0.0.1:41234/index.html',
+            webSocketDebuggerUrl: 'ws://127.0.0.1:41234/devtools/page/HOST_PAGE_RESYNC'
+          }
+        ])
+      );
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const port = server.address().port;
+  fs.writeFileSync(portFile, `${port}\n/devtools/browser/test\n`, 'utf8');
+
+  const OrigWebSocket = globalThis.WebSocket;
+  let activeWs = null;
+  const settingsReplies = [];
+  class MockWebSocket extends EventTarget {
+    static OPEN = 1;
+    constructor() {
+      super();
+      this.readyState = 1;
+      activeWs = this;
+      queueMicrotask(() => this.dispatchEvent(new Event('open')));
+    }
+    send(raw) {
+      const msg = JSON.parse(raw);
+      if (msg.method === 'Runtime.evaluate') {
+        const expr = String(msg.params?.expression || '');
+        const m = expr.match(/window\.__ag_on_settings_state\("([^"]+)",\s*(\{[\s\S]*\})\);/);
+        if (m) settingsReplies.push({ reqId: m[1], payload: JSON.parse(m[2]) });
+      }
+      queueMicrotask(() => {
+        this.dispatchEvent(
+          new MessageEvent('message', { data: JSON.stringify({ id: msg.id, result: { result: { value: true } } }) })
+        );
+      });
+    }
+    close() {
+      this.readyState = 3;
+    }
+  }
+  globalThis.WebSocket = MockWebSocket;
+
+  let manager = null;
+  try {
+    let installedBin = '';
+    const spawned = [];
+    const cfg = {
+      enabled: true,
+      channel: 'stable',
+      allowedOrigins: ['https://127.0.0.1'],
+      modules: { theme: true, i18n: true, metrics: false, promptSuggestions: true },
+      promptSuggestionModel: 'gemini-3.8-flash-low',
+      endpoints: [
+        {
+          channel: 'stable',
+          portFile,
+          lsLogFile: path.join(tmpDir, 'language_server.log'),
+          fallbackPort: 0,
+          channelInstalled: true,
+          conversationsDir: path.join(tmpDir, 'conversations')
+        }
+      ]
+    };
+    const engine = createPromptSuggestionEngine({
+      getConfig: () => cfg,
+      resolveBin: () => installedBin,
+      spawnImpl: (bin, args) => {
+        const child = createMockChild(bin, args);
+        spawned.push(child);
+        return child;
+      },
+      execFileImpl: async () => ({ stdout: 'gemini-3.8-flash-low\tGemini 3.8 Flash (Low)\n' }),
+      missingBinTtlMs: 60000
+    });
+    assert.equal(engine.getStatus().available, false);
+
+    manager = createCdpManager({
+      bundleCtrl: {
+        rebuildBundleIfNeeded: () => false,
+        getState: () => ({ activeConfig: cfg, cachedInjectScript: 'void 0;', cachedPatchVersion: '1.5.3-test' })
+      },
+      metricsReader: null,
+      promptSuggester: engine,
+      hasSqlite: () => false,
+      runOnce: true
+    });
+    await manager.sync();
+    assert.equal(spawned.length, 0);
+
+    // User installs agy while switch is already ON and clicks Re-detect
+    installedBin = '/opt/homebrew/bin/agy';
+    activeWs.dispatchEvent(
+      new MessageEvent('message', {
+        data: JSON.stringify({
+          method: 'Runtime.bindingCalled',
+          params: {
+            name: '__agGetSettingsState',
+            payload: JSON.stringify({ reqId: 'r-recheck', includeModels: true, refreshModels: true })
+          }
+        })
+      })
+    );
+    for (let i = 0; i < 40 && settingsReplies.length === 0; i++) {
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    assert.equal(settingsReplies.length, 1);
+    assert.equal(settingsReplies[0].payload.agyStatus.available, true);
+    assert.equal(spawned.length, 1, 'Re-detect must immediately start worker when promptSuggestions is already enabled');
+    assert.equal(
+      settingsReplies[0].payload.agyStatus.running || settingsReplies[0].payload.agyStatus.starting,
+      true
+    );
+    engine.stop({ terminateAll: true });
+    spawned[0].finishExit(0, 'SIGTERM');
+  } finally {
+    if (manager) manager.closeAll();
+    globalThis.WebSocket = OrigWebSocket;
+    server.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('agy startup ERROR result never fakes warmed=true, exposes errorCode/lastError, halts respawn loop until model change or resetError, and omits --effort for suffixless models', async () => {
+  let fakeNow = 10000;
+  const spawned = [];
+  const cfg = {
+    enabled: true,
+    modules: { promptSuggestions: true },
+    promptSuggestionModel: 'gemini-3.8-flash-low'
+  };
+  const engine = createPromptSuggestionEngine({
+    getConfig: () => cfg,
+    resolveBin: () => '/Users/demo/.local/bin/agy',
+    spawnImpl: (bin, args) => {
+      const child = createMockChild(bin, args);
+      spawned.push(child);
+      return child;
+    },
+    now: () => fakeNow
+  });
+
+  // 1. Default deprecated model emits ERROR result before init (exact agy 1.5.25 output)
+  engine.syncState({ eagerStart: true });
+  assert.equal(spawned.length, 1);
+  assert.ok(spawned[0].args.includes('--effort'));
+  spawned[0].stderr.emit(
+    'data',
+    Buffer.from('error: invalid model selection (--model "gemini-3.8-flash-low" --effort "low"): --effort is not supported for model "gemini-3.8-flash-low"\n')
+  );
+  spawned[0].stdout.emit(
+    'data',
+    Buffer.from(
+      JSON.stringify({
+        event: 'result',
+        result: {
+          conversation_id: '',
+          status: 'ERROR',
+          response: '',
+          error:
+            'invalid model selection (--model "gemini-3.8-flash-low" --effort "low"): --effort is not supported for model "gemini-3.8-flash-low"'
+        }
+      }) + '\n'
+    )
+  );
+  spawned[0].finishExit(1, null);
+
+  const errStatus = engine.getStatus();
+  assert.equal(errStatus.ready, false, 'Must not mark ready when init never arrived');
+  assert.equal(errStatus.warmed, false, 'Startup ERROR result must NEVER fake warmed=true');
+  assert.equal(errStatus.errorCode, 'invalid_model');
+  assert.match(errStatus.lastError, /invalid model selection/);
+
+  // 2. Subsequent background syncState() polls MUST NOT respawn in a loop for the same invalid model
+  fakeNow += 120000;
+  engine.syncState();
+  engine.syncState();
+  assert.equal(spawned.length, 1, 'Circuit breaker must halt respawn loop for invalid_model');
+
+  // 3. Suggest request while circuit-open settles immediately as uncompleted without spawning
+  const res = await engine.suggestWithMeta({
+    fingerprint: 'fp-blocked',
+    conversationId: 'c1',
+    lastUser: 'hi',
+    lastAssistant: 'done'
+  });
+  assert.deepEqual(res, { completed: false, suggestion: '' });
+  assert.equal(spawned.length, 1);
+
+  // 4. Switching to a suffixless custom model clears error & omits --effort flag
+  cfg.promptSuggestionModel = 'custom-single-tier';
+  engine.syncState({ eagerStart: true });
+  assert.equal(spawned.length, 2);
+  assert.equal(spawned[1].args.includes('--effort'), false, 'Suffixless model must omit --effort');
+  assert.equal(engine.getStatus().errorCode, '');
+
+  // 5. Real init + warmup OK result sets warmed=true cleanly
+  spawned[1].stdout.emit('data', Buffer.from(JSON.stringify({ event: 'init' }) + '\n'));
+  assert.equal(engine.getStatus().ready, true);
+  assert.equal(engine.getStatus().warmed, false);
+  spawned[1].stdout.emit(
+    'data',
+    Buffer.from(JSON.stringify({ event: 'result', result: { status: 'OK', response: 'OK' } }) + '\n')
+  );
+  assert.equal(engine.getStatus().warmed, true);
+  assert.equal(engine.getStatus().lastError, '');
+
+  engine.stop({ terminateAll: true });
+  spawned[1].finishExit(0, 'SIGTERM');
+});
+
+test('agy pre-ready non-zero exit captures stderr and applies exponential backoff (5s -> 15s)', () => {
+  let fakeNow = 50000;
+  const spawned = [];
+  const cfg = {
+    enabled: true,
+    modules: { promptSuggestions: true },
+    promptSuggestionModel: 'gemini-4-hydrogen-low'
+  };
+  const engine = createPromptSuggestionEngine({
+    getConfig: () => cfg,
+    resolveBin: () => '/Users/demo/.local/bin/agy',
+    spawnImpl: (bin, args) => {
+      const child = createMockChild(bin, args);
+      spawned.push(child);
+      return child;
+    },
+    now: () => fakeNow
+  });
+
+  // First crash -> 5s backoff
+  engine.syncState({ eagerStart: true });
+  assert.equal(spawned.length, 1);
+  spawned[0].stderr.emit('data', Buffer.from('error: temporary upstream disconnect\n'));
+  spawned[0].finishExit(1, null);
+  assert.equal(engine.getStatus().errorCode, 'worker_error');
+  assert.equal(engine.getStatus().lastError, 'temporary upstream disconnect');
+
+  fakeNow += 4999;
+  engine.syncState({ eagerStart: true });
+  assert.equal(spawned.length, 1, 'Must hold off before 5s backoff expires');
+
+  // After 5s -> retries once; second crash -> 15s backoff
+  fakeNow += 1;
+  engine.syncState({ eagerStart: true });
+  assert.equal(spawned.length, 2);
+  spawned[1].stderr.emit('data', Buffer.from('error: temporary upstream disconnect\n'));
+  spawned[1].finishExit(1, null);
+
+  fakeNow += 14999;
+  engine.syncState({ eagerStart: true });
+  assert.equal(spawned.length, 2, 'Second failure must back off 15s');
+
+  // Explicit resetError bypasses backoff immediately
+  engine.syncState({ resetError: true });
+  assert.equal(spawned.length, 3);
+  engine.stop({ terminateAll: true });
+  spawned[2].finishExit(0, 'SIGTERM');
+});
+
+test('frontend skips historical idle sessions & virtual-scroll changes, triggering only on generation end or empty -> reply', () => {
+  const h = createPromptSuggestionsHarness();
+  const pane = h.makePane({
+    cascadeId: 'conv-history',
+    userText: '旧问题',
+    assistantText: '旧回答。'
+  });
+  h.body.appendChild(pane.view);
+
+  // Opening an already-ended conversation must NOT fire a request
+  h.flushTimers({ maxDelay: 1000 });
+  assert.equal(h.requests.length, 0, 'opening historical conversation must not waste quota');
+
+  // Simulating virtual scroll revealing a different earlier assistant node without generating must NOT trigger
+  pane.assistantEl.textContent = '更早的历史回答。';
+  h.observers[0].trigger([{ type: 'childList', target: pane.view, addedNodes: [], removedNodes: [] }]);
+  h.flushTimers({ maxDelay: 1000 });
+  assert.equal(h.requests.length, 0, 'idle DOM text shift (e.g. scroll) must not trigger suggestion');
+
+  // Cancelling a generation BEFORE any new assistant text arrives must NOT re-trigger old turn
+  h.finishGeneration(pane);
+  assert.equal(h.requests.length, 0, 'cancelling before new reply text must not re-predict old turn');
+
+  // Brand-new reply after empty/user-last state triggers even without observing cancel button
+  pane.assistantEl.textContent = '';
+  h.observers[0].trigger([{ type: 'childList', target: pane.view, addedNodes: [], removedNodes: [] }]);
+  h.flushTimers({ maxDelay: 1000 });
+  pane.assistantEl.textContent = '新的快速回复已完成。';
+  h.observers[0].trigger([{ type: 'childList', target: pane.view, addedNodes: [], removedNodes: [] }]);
+  h.flushTimers({ maxDelay: 1000 });
+  assert.equal(h.requests.length, 1, 'new reply after user-last/empty turn should trigger');
+
+  for (const fn of h.window.__ag_cleanup_fns) fn();
+});
+
+test('acceptSuggestion restores ghost text when Lexical rejects synthetic insertion, and dismisses when inserted', () => {
+  const h = createPromptSuggestionsHarness();
+  const pane = h.makePane({
+    cascadeId: 'conv-accept-restore',
+    userText: '帮我跑测试',
+    assistantText: '测试已全部通过。'
+  });
+  h.body.appendChild(pane.view);
+  h.finishGeneration(pane);
+  assert.equal(h.requests.length, 1);
+
+  h.window.__ag_on_prompt_suggestion(h.requests[0].reqId, {
+    ok: true,
+    completed: true,
+    suggestion: '提交并推送代码'
+  });
+  assert.equal(h.getVisibleOverlayText(pane.host), '提交并推送代码');
+
+  // 1. Lexical rejects both beforeinput & paste (editor stays empty) -> suggestion MUST be restored!
+  pane.editor.focus();
+  const tab1 = h.document.dispatchEvent('keydown', { key: 'Tab' });
+  assert.equal(tab1.defaultPrevented, true);
+  assert.equal(h.getVisibleOverlayText(pane.host), '', 'temporarily hidden while insertion runs');
+  h.flushRafs();
+  assert.equal(h.getVisibleOverlayText(pane.host), '提交并推送代码', 'failed insertion must restore suggestion');
+
+  // 2. Lexical accepts insertion (editor becomes non-empty) -> suggestion dismissed and stays hidden even if cleared
+  const origDispatch = pane.editor.dispatchEvent.bind(pane.editor);
+  pane.editor.dispatchEvent = (ev) => {
+    if (ev && ev.type === 'beforeinput' && ev.data) {
+      pane.editor.textContent = ev.data;
+    }
+    return origDispatch(ev);
+  };
+  const tab2 = h.document.dispatchEvent('keydown', { key: 'Tab' });
+  assert.equal(tab2.defaultPrevented, true);
+  h.flushRafs();
+  assert.equal(pane.editor.textContent, '提交并推送代码');
+  pane.editor.textContent = '';
+  h.document.dispatchEvent('input');
+  assert.equal(h.getVisibleOverlayText(pane.host), '', 'successful insertion must mark fingerprint dismissed');
+
+  for (const fn of h.window.__ag_cleanup_fns) fn();
+});
+
+test('backend suggestion cache is keyed by model so switching promptSuggestionModel never serves stale results', async () => {
+  const spawned = [];
+  const cfg = {
+    enabled: true,
+    modules: { promptSuggestions: true },
+    promptSuggestionModel: 'gemini-4-hydrogen-low'
+  };
+  const engine = createPromptSuggestionEngine({
+    getConfig: () => cfg,
+    resolveBin: () => '/Users/demo/.local/bin/agy',
+    spawnImpl: (bin, args) => {
+      const child = createMockChild(bin, args);
+      spawned.push(child);
+      return child;
+    },
+    restartGraceMs: 5
+  });
+
+  const warm = (child) => {
+    child.stdout.emit('data', Buffer.from(JSON.stringify({ event: 'init' }) + '\n'));
+    child.stdout.emit('data', Buffer.from(JSON.stringify({ event: 'result', result: { status: 'OK', response: 'OK' } }) + '\n'));
+  };
+
+  // Turn under Model A
+  const pA = engine.suggestWithMeta({ fingerprint: 'fp-same', conversationId: 'c1', lastUser: 'u', lastAssistant: 'a' });
+  warm(spawned[0]);
+  spawned[0].stdout.emit(
+    'data',
+    Buffer.from(JSON.stringify({ event: 'result', result: { status: 'OK', response: '来自 Hydrogen 的建议' } }) + '\n')
+  );
+  assert.deepEqual(await pA, { completed: true, suggestion: '来自 Hydrogen 的建议' });
+
+  // Switch to Model B -> MUST NOT return Model A's cached suggestion for identical fingerprint
+  cfg.promptSuggestionModel = 'gemini-4-carbon-low';
+  const pB = engine.suggestWithMeta({ fingerprint: 'fp-same', conversationId: 'c1', lastUser: 'u', lastAssistant: 'a' });
+  spawned[0].finishExit(0, 'SIGTERM');
+  for (let i = 0; i < 30 && spawned.length < 2; i++) {
+    await new Promise((r) => setTimeout(r, 10));
+  }
+  assert.equal(spawned.length, 2);
+  warm(spawned[1]);
+  spawned[1].stdout.emit(
+    'data',
+    Buffer.from(JSON.stringify({ event: 'result', result: { status: 'OK', response: '来自 Carbon 的建议' } }) + '\n')
+  );
+  assert.deepEqual(await pB, { completed: true, suggestion: '来自 Carbon 的建议' });
+
+  // Switching back to Model A still hits Model A's isolated cache
+  cfg.promptSuggestionModel = 'gemini-4-hydrogen-low';
+  assert.deepEqual(
+    await engine.suggestWithMeta({ fingerprint: 'fp-same', conversationId: 'c1', lastUser: 'u', lastAssistant: 'a' }),
+    { completed: true, suggestion: '来自 Hydrogen 的建议' }
+  );
+
+  engine.stop({ terminateAll: true });
+  spawned[1].finishExit(0, 'SIGTERM');
 });

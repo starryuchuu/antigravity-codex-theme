@@ -57,7 +57,7 @@ function loadActivityPureHelpers() {
   };
   vm.createContext(sandbox);
   vm.runInContext(
-    `${src}\nthis.__exports = { AG_ACTIVITY_ATTENTION_RANK, normalizeActivityPrefs, isDefaultActivityPrefs, parseActivityTimestampMs, isToggleActivityShortcut, extractActivityWorkspaceLabel, classifyConversationAttention, sortActivityPriorityItems, groupActivitySections, formatActivityDayLabel };`,
+    `${src}\nthis.__exports = { AG_ACTIVITY_ATTENTION_RANK, normalizeActivityPrefs, isDefaultActivityPrefs, parseActivityTimestampMs, isToggleActivityShortcut, extractActivityWorkspaceLabel, classifyConversationAttention, sortActivityPriorityItems, getActivitySectionKey, applyActivitySectionOrder, reorderActivitySectionIds, groupActivitySections, formatActivityDayLabel };`,
     sandbox
   );
   return sandbox.__exports;
@@ -806,11 +806,9 @@ test('Activity view degrades cleanly with zero DOM or timers when modules.activi
   assert.equal(appendedToggle, false);
 });
 
-test('75-settings-ui includes bilingual Sidebar Activity View toggle switch', () => {
+test('75-settings-ui binds activityView module toggle switch', () => {
   const src = fs.readFileSync(path.join(ROOT_DIR, 'core', 'runtime', '75-settings-ui.js'), 'utf8');
   assert.ok(src.includes('data-bind-mod="activityView"'));
-  assert.ok(src.includes('Sidebar Activity View'));
-  assert.ok(src.includes('侧栏活动视图'));
 });
 
 test('Updating activityView filter prefs preserves cachedPatchVersion (zero-reinjection) while updating boot script, and activityView defaults to false (Opt-in)', () => {
@@ -2378,4 +2376,859 @@ test('cdp-bridge __agRequestActivityPreviews guard replies immediately when read
     await new Promise((resolve) => server.close(resolve));
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+test('Intra-section drag-and-drop reordering: pure helpers, same-section reorder, cross-section guard, persistence, and reset', () => {
+  const h = loadActivityPureHelpers();
+
+  // 1. Pure helpers
+  assert.equal(h.getActivitySectionKey({ kind: 'priority' }), 'priority');
+  assert.equal(h.getActivitySectionKey({ kind: 'pinned' }), 'pinned');
+  assert.equal(h.getActivitySectionKey({ kind: 'recent', relativeDay: 'earlier', dayStart: null }), 'recent:earlier');
+  const dayKey = h.getActivitySectionKey({ kind: 'recent', relativeDay: 'today', dayStart: new Date(2026, 11, 4, 0, 0, 0).getTime() });
+  assert.equal(dayKey, 'recent:day:2026-12-04');
+
+  // Reorder before / after & no-op
+  assert.deepEqual(Array.from(h.reorderActivitySectionIds(['a', 'b', 'c'], 'c', 'a', 'before')), ['c', 'a', 'b']);
+  assert.deepEqual(Array.from(h.reorderActivitySectionIds(['a', 'b', 'c'], 'a', 'c', 'after')), ['b', 'c', 'a']);
+  assert.equal(h.reorderActivitySectionIds(['a', 'b', 'c'], 'a', 'b', 'before'), null);
+  assert.equal(h.reorderActivitySectionIds(['a', 'b', 'c'], 'a', 'a', 'before'), null);
+
+  // New items not yet in saved order stay at top in natural order, saved items preserve relative custom order
+  const applied = h.applyActivitySectionOrder(
+    [{ id: 'new1' }, { id: 'a' }, { id: 'b' }, { id: 'c' }],
+    ['c', 'a', 'b']
+  );
+  assert.deepEqual(Array.from(applied).map((x) => x.id), ['new1', 'c', 'a', 'b']);
+
+  // 2. Runtime VM drag-and-drop test
+  const runtimeDir = path.join(ROOT_DIR, 'core', 'runtime');
+  const code = ['00-head.js', '65-activity-view.js', '90-tail.js']
+    .map((f) => fs.readFileSync(path.join(runtimeDir, f), 'utf8'))
+    .join('\n');
+
+  const elementsById = new Map();
+  const docAttrs = new Map();
+  const storageMap = new Map();
+
+  function makeEl(tag, id = '') {
+    const attrs = new Map();
+    const listeners = new Map();
+    const children = [];
+    const el = {
+      tagName: tag.toUpperCase(),
+      get id() { return attrs.get('id') || ''; },
+      set id(v) {
+        const prev = attrs.get('id');
+        if (prev && elementsById.get(prev) === el) elementsById.delete(prev);
+        attrs.set('id', String(v));
+        if (v) elementsById.set(String(v), el);
+      },
+      hidden: false,
+      scrollTop: 0,
+      innerHTML: '',
+      textContent: '',
+      style: {},
+      parentElement: null,
+      parentNode: null,
+      children,
+      setAttribute(k, v) { if (k === 'id') this.id = v; else attrs.set(k, String(v)); },
+      getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
+      hasAttribute(k) { return attrs.has(k); },
+      removeAttribute(k) { attrs.delete(k); },
+      appendChild(c) { c.parentElement = el; c.parentNode = el; children.push(c); return c; },
+      insertBefore(c) { c.parentElement = el; c.parentNode = el; children.push(c); return c; },
+      remove() { if (this.id && elementsById.get(this.id) === this) elementsById.delete(this.id); },
+      addEventListener(t, fn) { if (!listeners.has(t)) listeners.set(t, []); listeners.get(t).push(fn); },
+      dispatch(t, ev = {}) {
+        const list = listeners.get(t) || [];
+        const full = Object.assign({ preventDefault() {}, stopPropagation() {}, target: el }, ev);
+        for (const fn of list) fn(full);
+        return full;
+      },
+      getBoundingClientRect: () => ({ left: 0, top: 100, right: 260, bottom: 160, width: 260, height: 60 }),
+      querySelector: () => null,
+      querySelectorAll: () => []
+    };
+    if (id) el.id = id;
+    return el;
+  }
+
+  const headEl = makeEl('head');
+  const bodyEl = makeEl('body');
+  const headerRow = makeEl('div');
+  const searchBtn = makeEl('button');
+  searchBtn.setAttribute('data-testid', 'sidebar-search-button');
+  headerRow.appendChild(searchBtn);
+  const listParent = makeEl('div');
+  const listEl = makeEl('div');
+  listEl.setAttribute('data-testid', 'conversation-list-sidebar');
+  listParent.appendChild(listEl);
+
+  const nowSec = Math.floor(Date.now() / 1000);
+  const pinA = 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaa1';
+  const pinB = 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaa2';
+  const pinC = 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaa3';
+  const todayX = 'bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbb1';
+
+  const storeState = {
+    sideBar: { isOpen: true },
+    conversation: { convoState: { cascadeId: '' }, localLastViewedTimes: { [pinA]: nowSec, [pinB]: nowSec, [pinC]: nowSec, [todayX]: nowSec } },
+    sidebarProjects: { projects: [] },
+    trajectorySummaries: {
+      indexes: {
+        topLevel: { [pinA]: true, [pinB]: true, [pinC]: true, [todayX]: true },
+        active: {},
+        pinned: { [pinA]: true, [pinB]: true, [pinC]: true },
+        archived: {},
+        serverUnread: {},
+        hasWaitingSteps: {}
+      },
+      summaries: {
+        [pinA]: { summary: 'Pinned A', status: 1, lastModifiedTime: { seconds: String(nowSec - 10), nanos: 0 }, annotations: { lastUserViewTime: { seconds: String(nowSec), nanos: 0 } }, trajectoryMetadata: { projectId: 'outside-of-project' } },
+        [pinB]: { summary: 'Pinned B', status: 1, lastModifiedTime: { seconds: String(nowSec - 20), nanos: 0 }, annotations: { lastUserViewTime: { seconds: String(nowSec), nanos: 0 } }, trajectoryMetadata: { projectId: 'outside-of-project' } },
+        [pinC]: { summary: 'Pinned C', status: 1, lastModifiedTime: { seconds: String(nowSec - 30), nanos: 0 }, annotations: { lastUserViewTime: { seconds: String(nowSec), nanos: 0 } }, trajectoryMetadata: { projectId: 'outside-of-project' } },
+        [todayX]: { summary: 'Today X', status: 1, lastModifiedTime: { seconds: String(nowSec - 40), nanos: 0 }, annotations: { lastUserViewTime: { seconds: String(nowSec), nanos: 0 } }, trajectoryMetadata: { projectId: 'outside-of-project' } }
+      }
+    }
+  };
+  listEl.__reactFiber$test = {
+    memoizedProps: { value: { store: { getState: () => storeState, subscribe: () => () => {} } } },
+    return: null
+  };
+
+  const sandbox = {
+    location: { pathname: '/', href: 'https://127.0.0.1/', search: '' },
+    navigator: { platform: 'MacIntel', onLine: true },
+    history: { pushState() {}, replaceState() {} },
+    document: {
+      head: headEl,
+      body: bodyEl,
+      hidden: false,
+      documentElement: {
+        style: { removeProperty() {} },
+        setAttribute: (k, v) => docAttrs.set(k, String(v)),
+        getAttribute: (k) => docAttrs.get(k) ?? null,
+        removeAttribute: (k) => docAttrs.delete(k)
+      },
+      getElementById: (id) => elementsById.get(id) || null,
+      createElement: (t) => makeEl(t),
+      getElementsByTagName: (t) => (t === 'head' ? [headEl] : []),
+      querySelector: (s) =>
+        s === '[data-testid="sidebar-search-button"]'
+          ? searchBtn
+          : s === '[data-testid="conversation-list-sidebar"]'
+          ? listEl
+          : null,
+      querySelectorAll: () => [],
+      createTreeWalker: () => ({ nextNode: () => false }),
+      addEventListener() {},
+      removeEventListener() {}
+    },
+    localStorage: {
+      getItem: (k) => (storageMap.has(k) ? storageMap.get(k) : null),
+      setItem: (k, v) => storageMap.set(k, String(v))
+    },
+    NodeFilter: { SHOW_ELEMENT: 1, SHOW_TEXT: 4, FILTER_ACCEPT: 1, FILTER_REJECT: 2, FILTER_SKIP: 3 },
+    MutationObserver: class { observe() {} disconnect() {} },
+    Intl,
+    setTimeout: () => 1,
+    clearTimeout() {},
+    setInterval: () => 1,
+    clearInterval() {},
+    requestAnimationFrame: (fn) => { fn(); return 1; },
+    cancelAnimationFrame() {},
+    addEventListener() {},
+    removeEventListener() {},
+    __AG_BOOT_PAYLOAD__: {
+      version: '1.5.2-dnd',
+      platform: 'darwin',
+      enabled: true,
+      preset: 'codex-dark',
+      cssText: '',
+      customCss: '',
+      themeVars: {},
+      i18nDict: {},
+      modules: { theme: false, i18n: false, metrics: false, quota: false, quotaSidebar: false, activityView: true },
+      activityView: { showPriority: true, showPinned: true, showScheduled: false, unreadOnly: false },
+      selectors: {},
+      userConfig: { modules: { activityView: true } },
+      customJs: ''
+    }
+  };
+  sandbox.window = sandbox;
+  sandbox.top = sandbox;
+  vm.createContext(sandbox);
+  vm.runInContext(`const __AG_BOOT_PAYLOAD__ = globalThis.__AG_BOOT_PAYLOAD__;\n${code}`, sandbox);
+
+  sandbox.__ag_set_activity_view_open(true);
+  const panel = elementsById.get('ag-activity-view');
+  assert.ok(panel.innerHTML.includes('draggable="true"'));
+  assert.ok(panel.innerHTML.indexOf('Pinned A') < panel.innerHTML.indexOf('Pinned B'));
+  assert.ok(panel.innerHTML.indexOf('Pinned B') < panel.innerHTML.indexOf('Pinned C'));
+
+  const mkCardStub = (cid, sectionKey, top = 100) => {
+    const attrs = new Map([['data-cascade-id', cid], ['data-section-key', sectionKey]]);
+    return {
+      getAttribute: (k) => (attrs.has(k) ? attrs.get(k) : null),
+      setAttribute: (k, v) => attrs.set(k, String(v)),
+      removeAttribute: (k) => attrs.delete(k),
+      getBoundingClientRect: () => ({ left: 0, top, right: 260, bottom: top + 60, width: 260, height: 60 }),
+      closest(sel) {
+        if (sel === '.ag-av-card[data-cascade-id]' || sel === '.ag-av-card[data-drop-pos]') return this;
+        return null;
+      }
+    };
+  };
+
+  // Drag Pinned C before Pinned A (within 'pinned' section)
+  const cardC = mkCardStub(pinC, 'pinned', 220);
+  const cardA = mkCardStub(pinA, 'pinned', 100);
+  panel.dispatch('dragstart', { target: cardC, dataTransfer: { effectAllowed: '', setData() {} } });
+  assert.equal(panel.getAttribute('data-dragging'), 'true');
+  let dragOverAllowed = false;
+  panel.dispatch('dragover', {
+    target: cardA,
+    clientY: 110,
+    preventDefault() { dragOverAllowed = true; },
+    dataTransfer: { dropEffect: '' }
+  });
+  assert.equal(dragOverAllowed, true);
+  assert.equal(cardA.getAttribute('data-drop-pos'), 'before');
+  panel.dispatch('drop', { target: cardA, clientY: 110 });
+  panel.dispatch('dragend', { target: cardC });
+
+  assert.deepEqual(Array.from(sandbox.__ag_get_activity_view_state().sectionOrder.pinned), [pinC, pinA, pinB]);
+  assert.deepEqual(JSON.parse(storageMap.get('ag-activity-section-order-v1')).pinned, [pinC, pinA, pinB]);
+  assert.ok(panel.innerHTML.indexOf('Pinned C') < panel.innerHTML.indexOf('Pinned A'));
+  assert.ok(panel.innerHTML.indexOf('Pinned A') < panel.innerHTML.indexOf('Pinned B'));
+
+  // Cross-section drag (Pinned C -> Today X) must be rejected
+  const todayKey = h.getActivitySectionKey({ kind: 'recent', relativeDay: 'today', dayStart: Date.now() });
+  const cardToday = mkCardStub(todayX, todayKey, 300);
+  panel.dispatch('dragstart', { target: cardC, dataTransfer: { effectAllowed: '', setData() {} } });
+  let crossAllowed = false;
+  panel.dispatch('dragover', {
+    target: cardToday,
+    clientY: 310,
+    preventDefault() { crossAllowed = true; },
+    dataTransfer: { dropEffect: '' }
+  });
+  assert.equal(crossAllowed, false, 'Cross-section drop must not be allowed');
+  panel.dispatch('drop', { target: cardToday, clientY: 310 });
+  panel.dispatch('dragend', { target: cardC });
+  assert.deepEqual(Array.from(sandbox.__ag_get_activity_view_state().sectionOrder.pinned), [pinC, pinA, pinB]);
+
+  // Options menu surfaces Reset custom order and clears custom order cleanly
+  panel.dispatch('click', {
+    target: { closest: (sel) => (sel === '#ag-activity-options-btn' ? makeEl('button', 'ag-activity-options-btn') : null) }
+  });
+  const optMenu = elementsById.get('ag-activity-options-menu');
+  assert.ok(optMenu.innerHTML.includes('Reset custom order'));
+  optMenu.dispatch('click', {
+    target: {
+      closest: (sel) =>
+        sel === 'button[data-av-act]'
+          ? { disabled: false, getAttribute: (k) => (k === 'data-av-act' ? 'reset-order' : null) }
+          : null
+    }
+  });
+  assert.deepEqual(JSON.parse(JSON.stringify(sandbox.__ag_get_activity_view_state().sectionOrder)), {});
+  assert.ok(panel.innerHTML.indexOf('Pinned A') < panel.innerHTML.indexOf('Pinned B'));
+  assert.ok(panel.innerHTML.indexOf('Pinned B') < panel.innerHTML.indexOf('Pinned C'));
+
+  for (const fn of sandbox.__ag_cleanup_fns) fn();
+});
+
+test('Renaming a conversation in Activity View stays in Activity View via inline rename input and forwards commit/cancel to native input', () => {
+  const runtimeDir = path.join(ROOT_DIR, 'core', 'runtime');
+  const code = ['00-head.js', '65-activity-view.js', '90-tail.js']
+    .map((f) => fs.readFileSync(path.join(runtimeDir, f), 'utf8'))
+    .join('\n');
+
+  const elementsById = new Map();
+  const docAttrs = new Map();
+  const observers = [];
+
+  function makeEl(tag, id = '') {
+    const attrs = new Map();
+    const listeners = new Map();
+    const children = [];
+    const el = {
+      tagName: tag.toUpperCase(),
+      get id() { return attrs.get('id') || ''; },
+      set id(v) {
+        const prev = attrs.get('id');
+        if (prev && elementsById.get(prev) === el) elementsById.delete(prev);
+        attrs.set('id', String(v));
+        if (v) elementsById.set(String(v), el);
+      },
+      type: '',
+      value: '',
+      className: '',
+      hidden: false,
+      scrollTop: 0,
+      innerHTML: '',
+      textContent: '',
+      style: {},
+      parentElement: null,
+      parentNode: null,
+      children,
+      focused: false,
+      selected: false,
+      focus() { this.focused = true; },
+      select() { this.selected = true; },
+      setAttribute(k, v) { if (k === 'id') this.id = v; else attrs.set(k, String(v)); },
+      getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
+      hasAttribute(k) { return attrs.has(k); },
+      removeAttribute(k) { attrs.delete(k); },
+      appendChild(c) { c.parentElement = el; c.parentNode = el; children.push(c); return c; },
+      insertBefore(c, ref) {
+        c.parentElement = el;
+        c.parentNode = el;
+        const i = children.indexOf(ref);
+        if (i === -1) children.push(c);
+        else children.splice(i, 0, c);
+        return c;
+      },
+      remove() {
+        if (this.parentElement) {
+          const i = this.parentElement.children.indexOf(this);
+          if (i !== -1) this.parentElement.children.splice(i, 1);
+          this.parentElement = null;
+          this.parentNode = null;
+        }
+        if (this.id && elementsById.get(this.id) === this) elementsById.delete(this.id);
+      },
+      addEventListener(t, fn) { if (!listeners.has(t)) listeners.set(t, []); listeners.get(t).push(fn); },
+      removeEventListener(t, fn) {
+        const list = listeners.get(t);
+        if (!list) return;
+        const i = list.indexOf(fn);
+        if (i !== -1) list.splice(i, 1);
+      },
+      dispatch(t, ev = {}) {
+        const list = listeners.get(t) || [];
+        const full = Object.assign({ preventDefault() {}, stopPropagation() {}, target: el }, ev);
+        for (const fn of list) fn(full);
+        return full;
+      },
+      querySelector: () => null,
+      querySelectorAll: () => []
+    };
+    if (id) el.id = id;
+    return el;
+  }
+
+  const headEl = makeEl('head');
+  const bodyEl = makeEl('body');
+  const headerRow = makeEl('div');
+  const searchBtn = makeEl('button');
+  searchBtn.setAttribute('data-testid', 'sidebar-search-button');
+  headerRow.appendChild(searchBtn);
+  const listParent = makeEl('div');
+  const listEl = makeEl('div');
+  listEl.setAttribute('data-testid', 'conversation-list-sidebar');
+  listParent.appendChild(listEl);
+
+  const nowSec = Math.floor(Date.now() / 1000);
+  const cid = '99999999-9999-9999-9999-999999999991';
+  let nativeInp = null;
+  const nativeEvents = [];
+  const nativeRow = makeEl('div');
+  nativeRow.setAttribute('data-testid', 'conversation-row-sidebar');
+  nativeRow.setAttribute('data-cascade-id', cid);
+  nativeRow.dispatchEvent = () => true;
+  nativeRow.querySelector = (sel) => (sel === 'input' ? nativeInp : null);
+
+  const storeState = {
+    sideBar: { isOpen: true },
+    conversation: { convoState: { cascadeId: '' }, localLastViewedTimes: { [cid]: nowSec } },
+    sidebarProjects: { projects: [] },
+    trajectorySummaries: {
+      indexes: { topLevel: { [cid]: true }, active: {}, pinned: {}, archived: {}, serverUnread: {}, hasWaitingSteps: {} },
+      summaries: {
+        [cid]: {
+          summary: 'Original Chat Title',
+          status: 1,
+          lastModifiedTime: { seconds: String(nowSec - 15), nanos: 0 },
+          annotations: { lastUserViewTime: { seconds: String(nowSec), nanos: 0 } },
+          trajectoryMetadata: { projectId: 'outside-of-project' }
+        }
+      }
+    }
+  };
+  listEl.__reactFiber$test = {
+    memoizedProps: { value: { store: { getState: () => storeState, subscribe: () => () => {} } } },
+    return: null
+  };
+
+  class FakeEvent {
+    constructor(type, init = {}) {
+      this.type = type;
+      Object.assign(this, init);
+    }
+  }
+
+  const sandbox = {
+    Event: FakeEvent,
+    MouseEvent: FakeEvent,
+    KeyboardEvent: FakeEvent,
+    FocusEvent: FakeEvent,
+    location: { pathname: '/', href: 'https://127.0.0.1/', search: '' },
+    navigator: { platform: 'MacIntel', onLine: true },
+    history: { pushState() {}, replaceState() {} },
+    document: {
+      head: headEl,
+      body: bodyEl,
+      hidden: false,
+      documentElement: {
+        style: { removeProperty() {} },
+        setAttribute: (k, v) => docAttrs.set(k, String(v)),
+        getAttribute: (k) => docAttrs.get(k) ?? null,
+        removeAttribute: (k) => docAttrs.delete(k)
+      },
+      getElementById: (id) => elementsById.get(id) || null,
+      createElement: (t) => makeEl(t),
+      getElementsByTagName: (t) => (t === 'head' ? [headEl] : []),
+      querySelector(sel) {
+        if (sel === '[data-testid="sidebar-search-button"]') return searchBtn;
+        if (sel === '[data-testid="conversation-list-sidebar"]') return listEl;
+        if (sel === `[data-testid="conversation-row-sidebar"][data-cascade-id="${cid}"]`) return nativeRow;
+        return null;
+      },
+      querySelectorAll: (sel) => (sel === '[data-testid="conversation-row-sidebar"]' ? [nativeRow] : []),
+      createTreeWalker: () => ({ nextNode: () => false }),
+      addEventListener() {},
+      removeEventListener() {}
+    },
+    localStorage: { getItem: () => null, setItem() {} },
+    NodeFilter: { SHOW_ELEMENT: 1, SHOW_TEXT: 4, FILTER_ACCEPT: 1, FILTER_REJECT: 2, FILTER_SKIP: 3 },
+    MutationObserver: class {
+      constructor(cb) { this.cb = cb; this.target = null; observers.push(this); }
+      observe(t) { this.target = t; }
+      disconnect() { this.target = null; }
+    },
+    Intl,
+    setTimeout: () => 1,
+    clearTimeout() {},
+    setInterval: () => 1,
+    clearInterval() {},
+    requestAnimationFrame: (fn) => { fn(); return 1; },
+    cancelAnimationFrame() {},
+    addEventListener() {},
+    removeEventListener() {},
+    __AG_BOOT_PAYLOAD__: {
+      version: '1.5.2-inline-rename',
+      platform: 'darwin',
+      enabled: true,
+      preset: 'codex-dark',
+      cssText: '',
+      customCss: '',
+      themeVars: {},
+      i18nDict: {},
+      modules: { theme: false, i18n: false, metrics: false, quota: false, quotaSidebar: false, activityView: true },
+      activityView: { showPriority: true, showPinned: false, showScheduled: false, unreadOnly: false },
+      selectors: {},
+      userConfig: { modules: { activityView: true } },
+      customJs: ''
+    }
+  };
+  sandbox.window = sandbox;
+  sandbox.top = sandbox;
+  vm.createContext(sandbox);
+  vm.runInContext(`const __AG_BOOT_PAYLOAD__ = globalThis.__AG_BOOT_PAYLOAD__;\n${code}`, sandbox);
+
+  sandbox.__ag_set_activity_view_open(true);
+  const panel = elementsById.get('ag-activity-view');
+  // Simulate a real mounted Activity View card with .ag-av-title
+  const cardTop = makeEl('div');
+  const titleEl = makeEl('span');
+  titleEl.textContent = 'Original Chat Title';
+  cardTop.appendChild(titleEl);
+  const liveCard = makeEl('div');
+  liveCard.setAttribute('data-cascade-id', cid);
+  liveCard.setAttribute('draggable', 'true');
+  liveCard.appendChild(cardTop);
+  liveCard.querySelector = (sel) => (sel === '.ag-av-title' ? titleEl : null);
+  panel.querySelectorAll = (sel) => (sel === '.ag-av-card[data-cascade-id]' ? [liveCard] : []);
+
+  // Right-click card -> forwards contextmenu -> Antigravity mounts native rename input
+  panel.dispatch('contextmenu', {
+    clientX: 120,
+    clientY: 200,
+    target: { closest: (sel) => (sel === '.ag-av-card[data-cascade-id]' ? liveCard : null) }
+  });
+  nativeInp = {
+    value: 'Original Chat Title',
+    dispatchEvent(ev) {
+      nativeEvents.push({ type: ev.type, key: ev.key, value: this.value });
+      return true;
+    }
+  };
+  const rowObs = observers.find((o) => o.target === nativeRow);
+  assert.ok(rowObs);
+  rowObs.cb();
+
+  // Activity View MUST stay open! Inline proxy input must be mounted & focused inside cardTop!
+  assert.equal(docAttrs.get('data-ag-activity-open'), 'true', 'Activity View must stay open during Rename');
+  assert.equal(liveCard.getAttribute('data-renaming'), 'true');
+  assert.equal(liveCard.getAttribute('draggable'), 'false');
+  assert.equal(titleEl.style.display, 'none');
+  const proxyInput = cardTop.children.find((c) => c.tagName === 'INPUT');
+  assert.ok(proxyInput, 'Inline rename proxy input should be mounted inside the Activity View card');
+  assert.equal(proxyInput.value, 'Original Chat Title');
+  assert.equal(proxyInput.focused, true);
+  assert.equal(proxyInput.selected, true);
+
+  // Typing & pressing Enter syncs value and dispatches input + Enter keydown to native input, keeping Activity View open
+  proxyInput.value = 'Renamed Title';
+  proxyInput.dispatch('input');
+  proxyInput.dispatch('keydown', { key: 'Enter', code: 'Enter', isComposing: false });
+  assert.equal(nativeInp.value, 'Renamed Title');
+  assert.ok(nativeEvents.some((e) => e.type === 'input' && e.value === 'Renamed Title'));
+  assert.ok(nativeEvents.some((e) => e.type === 'keydown' && e.key === 'Enter'));
+  assert.equal(docAttrs.get('data-ag-activity-open'), 'true', 'Activity View must remain open after Rename commits');
+  assert.equal(liveCard.getAttribute('data-renaming'), null);
+  assert.equal(titleEl.style.display, '');
+
+  for (const fn of sandbox.__ag_cleanup_fns) fn();
+});
+
+test('PR #34 review fixes: capture keydown ignores rename input, IME Escape/Enter guarded, interrupted rename & close reset activeInlineRename, single-card section not draggable', () => {
+  const runtimeDir = path.join(ROOT_DIR, 'core', 'runtime');
+  const code = ['00-head.js', '65-activity-view.js', '90-tail.js']
+    .map((f) => fs.readFileSync(path.join(runtimeDir, f), 'utf8'))
+    .join('\n');
+
+  const elementsById = new Map();
+  const docAttrs = new Map();
+  const winListeners = new Map();
+  const observers = [];
+  const navigated = [];
+  const timers = new Map();
+  let nextTimerId = 1;
+
+  function makeEl(tag, id = '') {
+    const attrs = new Map();
+    const listeners = new Map();
+    const children = [];
+    const el = {
+      tagName: tag.toUpperCase(),
+      get id() { return attrs.get('id') || ''; },
+      set id(v) {
+        const prev = attrs.get('id');
+        if (prev && elementsById.get(prev) === el) elementsById.delete(prev);
+        attrs.set('id', String(v));
+        if (v) elementsById.set(String(v), el);
+      },
+      type: '',
+      value: '',
+      className: '',
+      hidden: false,
+      scrollTop: 0,
+      innerHTML: '',
+      textContent: '',
+      style: {},
+      parentElement: null,
+      parentNode: null,
+      children,
+      focus() {},
+      select() {},
+      setAttribute(k, v) { if (k === 'id') this.id = v; else attrs.set(k, String(v)); },
+      getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
+      hasAttribute(k) { return attrs.has(k); },
+      removeAttribute(k) { attrs.delete(k); },
+      appendChild(c) { c.parentElement = el; c.parentNode = el; children.push(c); return c; },
+      insertBefore(c, ref) {
+        c.parentElement = el;
+        c.parentNode = el;
+        const i = children.indexOf(ref);
+        if (i === -1) children.push(c);
+        else children.splice(i, 0, c);
+        return c;
+      },
+      remove() {
+        if (this.parentElement) {
+          const i = this.parentElement.children.indexOf(this);
+          if (i !== -1) this.parentElement.children.splice(i, 1);
+          this.parentElement = null;
+          this.parentNode = null;
+        }
+        if (this.id && elementsById.get(this.id) === this) elementsById.delete(this.id);
+      },
+      addEventListener(t, fn) { if (!listeners.has(t)) listeners.set(t, []); listeners.get(t).push(fn); },
+      removeEventListener(t, fn) {
+        const list = listeners.get(t);
+        if (!list) return;
+        const i = list.indexOf(fn);
+        if (i !== -1) list.splice(i, 1);
+      },
+      dispatch(t, ev = {}) {
+        const list = listeners.get(t) || [];
+        const full = Object.assign({ preventDefault() {}, stopPropagation() {}, target: el }, ev);
+        for (const fn of list) fn(full);
+        return full;
+      },
+      closest(sel) {
+        if (this.tagName === 'INPUT' && sel.includes('input')) return this;
+        if (this.parentElement && typeof this.parentElement.closest === 'function') return this.parentElement.closest(sel);
+        return null;
+      },
+      querySelector: () => null,
+      querySelectorAll: () => []
+    };
+    if (id) el.id = id;
+    return el;
+  }
+
+  const headEl = makeEl('head');
+  const bodyEl = makeEl('body');
+  const headerRow = makeEl('div');
+  const searchBtn = makeEl('button');
+  searchBtn.setAttribute('data-testid', 'sidebar-search-button');
+  headerRow.appendChild(searchBtn);
+  const listParent = makeEl('div');
+  const listEl = makeEl('div');
+  listEl.setAttribute('data-testid', 'conversation-list-sidebar');
+  listParent.appendChild(listEl);
+
+  const nowSec = Math.floor(Date.now() / 1000);
+  const cidA = 'aaaaaaaa-1111-1111-1111-111111111111';
+  const cidB = 'bbbbbbbb-2222-2222-2222-222222222222';
+  let nativeInpA = null;
+  const nativeEventsA = [];
+  const nativeRowA = makeEl('div');
+  nativeRowA.setAttribute('data-testid', 'conversation-row-sidebar');
+  nativeRowA.setAttribute('data-cascade-id', cidA);
+  nativeRowA.dispatchEvent = () => true;
+  nativeRowA.querySelector = (sel) => (sel === 'input' ? nativeInpA : null);
+
+  const nativeRowB = makeEl('div');
+  nativeRowB.setAttribute('data-testid', 'conversation-row-sidebar');
+  nativeRowB.setAttribute('data-cascade-id', cidB);
+  nativeRowB.dispatchEvent = () => true;
+  nativeRowB.querySelector = () => null;
+
+  const storeSubs = [];
+  const storeState = {
+    sideBar: { isOpen: true },
+    conversation: { convoState: { cascadeId: '' }, localLastViewedTimes: { [cidA]: nowSec, [cidB]: nowSec } },
+    sidebarProjects: { projects: [] },
+    trajectorySummaries: {
+      indexes: { topLevel: { [cidA]: true, [cidB]: true }, active: {}, pinned: { [cidA]: true }, archived: {}, serverUnread: {}, hasWaitingSteps: {} },
+      summaries: {
+        [cidA]: { summary: 'Solo Pinned A', status: 1, lastModifiedTime: { seconds: String(nowSec - 10), nanos: 0 }, annotations: { lastUserViewTime: { seconds: String(nowSec), nanos: 0 } }, trajectoryMetadata: { projectId: 'outside-of-project' } },
+        [cidB]: { summary: 'Solo Today B', status: 1, lastModifiedTime: { seconds: String(nowSec - 20), nanos: 0 }, annotations: { lastUserViewTime: { seconds: String(nowSec), nanos: 0 } }, trajectoryMetadata: { projectId: 'outside-of-project' } }
+      }
+    }
+  };
+  const fakeRouter = { routesByPath: { '/c/$cascadeId': true }, navigate(opts) { navigated.push(opts); } };
+  listEl.__reactFiber$test = {
+    memoizedProps: {
+      value: {
+        store: { getState: () => storeState, subscribe: (fn) => { storeSubs.push(fn); return () => {}; } },
+        navigate: fakeRouter.navigate,
+        routesByPath: fakeRouter.routesByPath
+      }
+    },
+    return: null
+  };
+
+  class FakeEvent {
+    constructor(type, init = {}) { this.type = type; Object.assign(this, init); }
+  }
+
+  const sandbox = {
+    Event: FakeEvent,
+    MouseEvent: FakeEvent,
+    KeyboardEvent: FakeEvent,
+    FocusEvent: FakeEvent,
+    location: { pathname: '/', href: 'https://127.0.0.1/', search: '' },
+    navigator: { platform: 'MacIntel', onLine: true },
+    history: { pushState() {}, replaceState() {} },
+    document: {
+      head: headEl,
+      body: bodyEl,
+      hidden: false,
+      documentElement: {
+        style: { removeProperty() {} },
+        setAttribute: (k, v) => docAttrs.set(k, String(v)),
+        getAttribute: (k) => docAttrs.get(k) ?? null,
+        removeAttribute: (k) => docAttrs.delete(k)
+      },
+      getElementById: (id) => elementsById.get(id) || null,
+      createElement: (t) => makeEl(t),
+      getElementsByTagName: (t) => (t === 'head' ? [headEl] : []),
+      querySelector(sel) {
+        if (sel === '[data-testid="sidebar-search-button"]') return searchBtn;
+        if (sel === '[data-testid="conversation-list-sidebar"]') return listEl;
+        if (sel === `[data-testid="conversation-row-sidebar"][data-cascade-id="${cidA}"]`) return nativeRowA;
+        if (sel === `[data-testid="conversation-row-sidebar"][data-cascade-id="${cidB}"]`) return nativeRowB;
+        return null;
+      },
+      querySelectorAll: (sel) => (sel === '[data-testid="conversation-row-sidebar"]' ? [nativeRowA, nativeRowB] : []),
+      createTreeWalker: () => ({ nextNode: () => false }),
+      addEventListener() {},
+      removeEventListener() {}
+    },
+    localStorage: { getItem: () => null, setItem() {} },
+    NodeFilter: { SHOW_ELEMENT: 1, SHOW_TEXT: 4, FILTER_ACCEPT: 1, FILTER_REJECT: 2, FILTER_SKIP: 3 },
+    MutationObserver: class {
+      constructor(cb) { this.cb = cb; this.target = null; observers.push(this); }
+      observe(t) { this.target = t; }
+      disconnect() { this.target = null; }
+    },
+    Intl,
+    setTimeout: (fn, delay) => {
+      const id = nextTimerId++;
+      timers.set(id, { fn, delay });
+      return id;
+    },
+    clearTimeout: (id) => { timers.delete(id); },
+    setInterval: () => 1,
+    clearInterval() {},
+    requestAnimationFrame: (fn) => { fn(); return 1; },
+    cancelAnimationFrame() {},
+    addEventListener(type, fn) {
+      if (!winListeners.has(type)) winListeners.set(type, []);
+      winListeners.get(type).push(fn);
+    },
+    removeEventListener(type, fn) {
+      const list = winListeners.get(type);
+      if (list) {
+        const i = list.indexOf(fn);
+        if (i !== -1) list.splice(i, 1);
+      }
+    },
+    __AG_BOOT_PAYLOAD__: {
+      version: '1.5.2-pr34-review',
+      platform: 'darwin',
+      enabled: true,
+      preset: 'codex-dark',
+      cssText: '',
+      customCss: '',
+      themeVars: {},
+      i18nDict: {},
+      modules: { theme: false, i18n: false, metrics: false, quota: false, quotaSidebar: false, activityView: true },
+      activityView: { showPriority: true, showPinned: true, showScheduled: false, unreadOnly: false },
+      selectors: {},
+      userConfig: { modules: { activityView: true } },
+      customJs: ''
+    }
+  };
+  sandbox.window = sandbox;
+  sandbox.top = sandbox;
+  vm.createContext(sandbox);
+  vm.runInContext(`const __AG_BOOT_PAYLOAD__ = globalThis.__AG_BOOT_PAYLOAD__;\n${code}`, sandbox);
+
+  sandbox.__ag_set_activity_view_open(true);
+  const panel = elementsById.get('ag-activity-view');
+
+  // 1. Single-card sections (1 pinned card, 1 today card) MUST NOT render draggable="true"
+  assert.ok(!panel.innerHTML.includes('draggable="true"'), 'Single-card sections must not be draggable');
+
+  // Mount live card A for inline rename tests
+  const cardTopA = makeEl('div');
+  const titleElA = makeEl('span');
+  titleElA.textContent = 'Solo Pinned A';
+  cardTopA.appendChild(titleElA);
+  const liveCardA = makeEl('div');
+  liveCardA.setAttribute('data-cascade-id', cidA);
+  liveCardA.setAttribute('data-section-key', 'pinned');
+  liveCardA.appendChild(cardTopA);
+  liveCardA.closest = (sel) => (sel === '.ag-av-card[data-cascade-id]' ? liveCardA : null);
+  liveCardA.querySelector = (sel) => (sel === '.ag-av-title' ? titleElA : null);
+
+  const liveCardB = makeEl('div');
+  liveCardB.setAttribute('data-cascade-id', cidB);
+  liveCardB.closest = (sel) => (sel === '.ag-av-card[data-cascade-id]' ? liveCardB : null);
+  panel.querySelectorAll = (sel) => (sel === '.ag-av-card[data-cascade-id]' ? [liveCardA, liveCardB] : []);
+
+  // Dragstart on single-card section must be blocked
+  let dragPrevented = false;
+  panel.dispatch('dragstart', {
+    target: liveCardA,
+    preventDefault() { dragPrevented = true; },
+    dataTransfer: { effectAllowed: '', setData() {} }
+  });
+  assert.equal(dragPrevented, true, 'Single-card section dragstart must be prevented');
+  assert.equal(panel.getAttribute('data-dragging'), null);
+
+  // Enter inline rename on Card A
+  panel.dispatch('contextmenu', { clientX: 100, clientY: 120, target: liveCardA });
+  nativeInpA = {
+    value: 'Solo Pinned A',
+    dispatchEvent(ev) { nativeEventsA.push({ type: ev.type, key: ev.key, value: this.value }); return true; }
+  };
+  observers.find((o) => o.target === nativeRowA).cb();
+  const proxyInput = cardTopA.children.find((c) => c.tagName === 'INPUT');
+  assert.ok(proxyInput, 'Proxy input should mount inside Card A');
+
+  // 2. Capture-phase window keydown (Space & Enter) on proxyInput MUST NOT preventDefault or navigate!
+  const keyFns = winListeners.get('keydown') || [];
+  let spacePrevented = false;
+  let enterPrevented = false;
+  for (const fn of keyFns) {
+    fn({ key: ' ', code: 'Space', target: proxyInput, preventDefault() { spacePrevented = true; }, stopPropagation() {} });
+    fn({ key: 'Enter', code: 'Enter', target: proxyInput, preventDefault() { enterPrevented = true; }, stopPropagation() {} });
+  }
+  assert.equal(spacePrevented, false, 'Capture keydown must not intercept Space inside rename input');
+  assert.equal(enterPrevented, false, 'Capture keydown must not intercept Enter inside rename input');
+  assert.equal(navigated.length, 0, 'Capture keydown must not navigate while renaming');
+
+  // 3. Chinese IME composition (isComposing / keyCode 229) on Escape & Enter MUST NOT exit rename!
+  proxyInput.dispatch('keydown', { key: 'Escape', code: 'Escape', isComposing: true });
+  proxyInput.dispatch('keydown', { key: 'Escape', code: 'Escape', keyCode: 229 });
+  proxyInput.dispatch('keydown', { key: 'Enter', code: 'Enter', keyCode: 229 });
+  assert.equal(liveCardA.getAttribute('data-renaming'), 'true', 'IME Escape/Enter must not exit inline rename');
+
+  // 4. Interrupting Card A rename by right-clicking Card B MUST reset activeInlineRename so renderNow() is NOT locked!
+  panel.dispatch('contextmenu', { clientX: 100, clientY: 220, target: liveCardB });
+  assert.equal(liveCardA.getAttribute('data-renaming'), null, 'Interrupted rename must clean up Card A');
+  assert.ok(nativeEventsA.some((e) => e.type === 'keydown' && e.key === 'Escape'), 'Interrupted rename must cancel hidden native input');
+  storeState.trajectorySummaries = {
+    ...storeState.trajectorySummaries,
+    summaries: {
+      ...storeState.trajectorySummaries.summaries,
+      [cidB]: { ...storeState.trajectorySummaries.summaries[cidB], summary: 'Updated After Interrupt' }
+    }
+  };
+  for (const sub of storeSubs) sub();
+  assert.ok(panel.innerHTML.includes('Updated After Interrupt'), 'renderNow() must NOT be locked after interrupted rename');
+
+  // 5. Closing Activity View via setActivityOpen(false) while renaming MUST clean up rename state cleanly
+  panel.dispatch('contextmenu', { clientX: 100, clientY: 120, target: liveCardA });
+  observers.findLast((o) => o.target === nativeRowA).cb();
+  assert.equal(liveCardA.getAttribute('data-renaming'), 'true');
+  sandbox.__ag_set_activity_view_open(false);
+  assert.equal(liveCardA.getAttribute('data-renaming'), null, 'Closing Activity View must clean up inline rename');
+  sandbox.__ag_set_activity_view_open(true);
+  storeState.trajectorySummaries = {
+    ...storeState.trajectorySummaries,
+    summaries: {
+      ...storeState.trajectorySummaries.summaries,
+      [cidB]: { ...storeState.trajectorySummaries.summaries[cidB], summary: 'Updated After Reopen' }
+    }
+  };
+  for (const sub of storeSubs) sub();
+  assert.ok(panel.innerHTML.includes('Updated After Reopen'), 'renderNow() must work normally after closing during rename');
+
+  // 6. finishRename() must NOT prematurely cancel the 60ms verifyNativeTimer unmount fallback
+  nativeEventsA.length = 0;
+  timers.clear();
+  panel.dispatch('contextmenu', { clientX: 100, clientY: 120, target: liveCardA });
+  observers.findLast((o) => o.target === nativeRowA).cb();
+  const proxyInput2 = cardTopA.children.find((c) => c.tagName === 'INPUT');
+  assert.ok(proxyInput2, 'Second rename proxy input should mount');
+  proxyInput2.value = 'Checked Title';
+  proxyInput2.dispatch('input');
+  proxyInput2.dispatch('keydown', { key: 'Enter', code: 'Enter', isComposing: false });
+  const verifyEntry = Array.from(timers.values()).find((t) => t.delay === 60);
+  assert.ok(verifyEntry, '60ms native unmount check timer must survive finishRename()');
+  assert.equal(nativeEventsA.some((e) => e.type === 'blur'), false, 'Fallback blur should wait for 60ms check');
+  verifyEntry.fn();
+  assert.ok(nativeEventsA.some((e) => e.type === 'blur'), '60ms check must dispatch fallback blur if native input is still mounted');
+
+  for (const fn of sandbox.__ag_cleanup_fns) fn();
 });

@@ -1,6 +1,6 @@
 {
   "name": "antigravity-codex-theme",
-  "version": "1.5.0",
+  "version": "1.5.5",
   "description": "Chinese UI localization, Codex pure-white & charcoal-dark theme, per-turn token stats, expandable usage panels, and 4-state session status indicator for Google Antigravity.",
   "type": "module",
   "license": "MIT",

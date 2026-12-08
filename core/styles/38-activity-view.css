@@ -658,3 +658,75 @@ html[data-ag-activity-open="true"] #ag-activity-view {
 :is(html[data-ag-theme-mode="dark"], body.dark, body.theme-dark) #ag-activity-options-menu .ag-av-menu-sep {
   background-color: rgba(255, 255, 255, 0.09);
 }
+
+/* Intra-section drag-and-drop reordering */
+#ag-activity-view .ag-av-card[data-dragging="true"] {
+  opacity: 0.42 !important;
+  cursor: grabbing !important;
+}
+
+#ag-activity-view[data-dragging="true"] .ag-av-card:hover .ag-av-card-actions,
+#ag-activity-view[data-dragging="true"] .ag-av-card:focus-within .ag-av-card-actions {
+  display: none !important;
+}
+
+#ag-activity-view[data-dragging="true"] .ag-av-card:hover .ag-av-workspace,
+#ag-activity-view[data-dragging="true"] .ag-av-card:focus-within .ag-av-workspace {
+  display: inline !important;
+}
+
+#ag-activity-view .ag-av-card[data-drop-pos="before"]::before,
+#ag-activity-view .ag-av-card[data-drop-pos="after"]::after {
+  content: '';
+  position: absolute;
+  left: 8px;
+  right: 8px;
+  height: 2px;
+  border-radius: 9999px;
+  background-color: #2B7FFF;
+  pointer-events: none;
+  z-index: 2;
+}
+
+:is(html[data-ag-theme-mode="dark"], body.dark, body.theme-dark) #ag-activity-view .ag-av-card[data-drop-pos="before"]::before,
+:is(html[data-ag-theme-mode="dark"], body.dark, body.theme-dark) #ag-activity-view .ag-av-card[data-drop-pos="after"]::after {
+  background-color: #58A6FF;
+}
+
+#ag-activity-view .ag-av-card[data-drop-pos="before"]::before {
+  top: -1px;
+}
+
+#ag-activity-view .ag-av-card[data-drop-pos="after"]::after {
+  bottom: -1px;
+}
+
+/* Inline rename input inside Activity View card (keeps Activity View open during Rename) */
+#ag-activity-view .ag-av-card[data-renaming="true"] .ag-av-workspace,
+#ag-activity-view .ag-av-card[data-renaming="true"] .ag-av-card-actions {
+  display: none !important;
+}
+
+#ag-activity-view .ag-av-rename-input {
+  flex: 1 1 auto;
+  min-width: 0;
+  width: 100%;
+  height: 22px;
+  padding: 1px 6px;
+  border: 1px solid #2B7FFF !important;
+  border-radius: 5px;
+  background-color: #FFFFFF !important;
+  color: #0D0D0D !important;
+  font-size: 13px;
+  line-height: 18px;
+  font-weight: 500;
+  outline: none;
+  box-shadow: 0 0 0 2px rgba(43, 127, 255, 0.22);
+}
+
+:is(html[data-ag-theme-mode="dark"], body.dark, body.theme-dark) #ag-activity-view .ag-av-rename-input {
+  border-color: #58A6FF !important;
+  background-color: #1F1F1F !important;
+  color: #FFFFFF !important;
+  box-shadow: 0 0 0 2px rgba(88, 166, 255, 0.24);
+}

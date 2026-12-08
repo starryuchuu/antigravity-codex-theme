@@ -1434,3 +1434,159 @@ test('mountQuotaUi renders paused disabled 5h bucket dimmed alongside exhausted 
 
   for (const fn of sandbox.__ag_cleanup_fns) fn();
 });
+
+test('mountQuotaUi hoists #ag-quota above horizontal flex row wrapper around settings-button (Antigravity 2.37.0+)', async () => {
+  const parts = ['00-head.js', '30-antigravity-probe.js', '55-quota-ui.js', '90-tail.js'];
+  const code = parts.map((p) => fs.readFileSync(path.join(RUNTIME_DIR, p), 'utf8')).join('\n');
+
+  const head = new FakeElement('HEAD');
+  const body = new FakeElement('BODY');
+  body._isRoot = true;
+  const sidebarRoot = new FakeElement('DIV', { className: 'h-full w-full flex flex-col pb-2 bg-sidebar' });
+  const footerCol = new FakeElement('DIV', { className: 'flex flex-col gap-px pt-2 px-2' });
+  const settingsRow = new FakeElement('DIV', { className: 'flex items-center min-w-0' });
+  const settingsBtn = new FakeElement('BUTTON', { 'data-testid': 'settings-button', textContent: 'Settings' });
+  settingsRow.appendChild(settingsBtn);
+  footerCol.appendChild(settingsRow);
+  sidebarRoot.appendChild(footerCol);
+  body.appendChild(sidebarRoot);
+
+  const cloudCodeService = {
+    async retrieveUserQuotaSummary() {
+      return SAMPLE_QUOTA_RESPONSE;
+    }
+  };
+  sidebarRoot.__reactFiber$test = { memoizedProps: { value: { core: { cloudCodeService } } }, return: null };
+
+  const fakeDoc = {
+    head, body, hidden: false, documentElement: new FakeElement('HTML'),
+    getElementById: (id) => head.querySelector('#' + id) || body.querySelector('#' + id),
+    createElement: (tag) => new FakeElement(tag),
+    getElementsByTagName: (t) => (t === 'head' ? [head] : []),
+    querySelector: (sel) => body.querySelector(sel),
+    querySelectorAll: (sel) => body.querySelectorAll(sel),
+    addEventListener() {}, removeEventListener() {}
+  };
+  const sandbox = {
+    Date,
+    __AG_BOOT_PAYLOAD__: {
+      version: '1.5.0-test', platform: 'win32', enabled: true, cssText: '', customCss: '', themeVars: {}, i18nDict: {},
+      quotaStyle: 'segments',
+      quotaOtherStyle: 'lines',
+      modules: { theme: false, i18n: true, metrics: false, quota: false, quotaSidebar: true, promptSuggestions: false, deadlockHealer: false, zoomShortcuts: false },
+      selectors: {}, userConfig: { quotaStyle: 'segments', quotaOtherStyle: 'lines', modules: { i18n: true, quota: false, quotaSidebar: true } }, customJs: ''
+    },
+    location: { pathname: '/', href: 'http://127.0.0.1/', search: '' },
+    navigator: { platform: 'Win32', onLine: true },
+    history: { pushState() {}, replaceState() {} },
+    innerWidth: 1280, innerHeight: 900, document: fakeDoc,
+    addEventListener() {}, removeEventListener() {},
+    setInterval: () => 1, clearInterval() {}, setTimeout: (fn) => { fn(); return 1; }, clearTimeout() {},
+    requestAnimationFrame: () => 1,
+    MutationObserver: class { observe() {} disconnect() {} },
+    console
+  };
+  sandbox.window = sandbox;
+  sandbox.top = sandbox;
+  vm.createContext(sandbox);
+  vm.runInContext(`const __AG_BOOT_PAYLOAD__ = globalThis.__AG_BOOT_PAYLOAD__;\n${code}`, sandbox);
+  await new Promise((r) => setImmediate(r));
+
+  const quotaEl = fakeDoc.getElementById('ag-quota');
+  assert.ok(quotaEl, '#ag-quota must mount');
+  assert.equal(quotaEl.parentElement, footerCol, '#ag-quota must mount inside the vertical footer column, not the horizontal row wrapper');
+  assert.equal(quotaEl.nextElementSibling, settingsRow, '#ag-quota must be inserted right before the settings row wrapper');
+  assert.equal(settingsRow.children.length, 1, 'Horizontal settings row wrapper must keep only settings-button');
+
+  for (const fn of sandbox.__ag_cleanup_fns) fn();
+});
+
+test('sidebar #ag-quota climbs out of Windows horizontal WSL settings row and stays stable across MutationObserver checks', async () => {
+  const parts = ['00-head.js', '30-antigravity-probe.js', '55-quota-ui.js', '90-tail.js'];
+  const code = parts.map((p) => fs.readFileSync(path.join(RUNTIME_DIR, p), 'utf8')).join('\n');
+
+  const body = new FakeElement('BODY');
+  body._isRoot = true;
+  const head = new FakeElement('HEAD');
+  head._isRoot = true;
+
+  const sidebar = new FakeElement('DIV', { className: 'h-full w-full flex flex-col pb-2 bg-sidebar' });
+  const footer = new FakeElement('DIV', { className: 'flex flex-col gap-px pt-2 px-2' });
+  const wslRow = new FakeElement('DIV', { className: 'flex items-center min-w-0' });
+  const settingsBtn = new FakeElement('BUTTON', { 'data-testid': 'settings-button', textContent: '系统设置' });
+  const wslLabel = new FakeElement('SPAN', { 'data-testid': 'sidebar-wsl-label', textContent: 'WSL: Ubuntu' });
+  wslRow.appendChild(settingsBtn);
+  wslRow.appendChild(wslLabel);
+  footer.appendChild(wslRow);
+  sidebar.appendChild(footer);
+  body.appendChild(sidebar);
+
+  const fakeService = { async retrieveUserQuotaSummary() { return SAMPLE_QUOTA_RESPONSE; } };
+  footer.__reactFiber$test = { memoizedProps: { value: { core: { cloudCodeService: fakeService } } }, return: null };
+
+  let obsCallback = null;
+  let insertBeforeCalls = 0;
+  const origInsertBefore = footer.insertBefore.bind(footer);
+  footer.insertBefore = (node, ref) => {
+    insertBeforeCalls++;
+    return origInsertBefore(node, ref);
+  };
+
+  const fakeDoc = {
+    head, body, hidden: false, documentElement: new FakeElement('HTML'),
+    getElementById: (id) => head.querySelector('#' + id) || body.querySelector('#' + id),
+    createElement: (tag) => new FakeElement(tag),
+    getElementsByTagName: (t) => (t === 'head' ? [head] : []),
+    querySelector: (sel) => body.querySelector(sel),
+    querySelectorAll: (sel) => body.querySelectorAll(sel),
+    addEventListener() {}, removeEventListener() {}
+  };
+  const sandbox = {
+    Date,
+    __AG_BOOT_PAYLOAD__: {
+      version: '1.5.1-test', platform: 'win32', enabled: true, cssText: '', customCss: '', themeVars: {}, i18nDict: {},
+      quotaStyle: 'segments',
+      quotaOtherStyle: 'lines',
+      modules: { theme: false, i18n: true, metrics: false, quota: false, quotaSidebar: true, promptSuggestions: false, deadlockHealer: false, zoomShortcuts: false },
+      selectors: {}, userConfig: { quotaStyle: 'segments', quotaOtherStyle: 'lines', modules: { i18n: true, quota: false, quotaSidebar: true } }, customJs: ''
+    },
+    location: { pathname: '/', href: 'http://127.0.0.1/', search: '' },
+    navigator: { platform: 'Win32', onLine: true },
+    history: { pushState() {}, replaceState() {} },
+    innerWidth: 1280, innerHeight: 900, document: fakeDoc,
+    getComputedStyle: (el) => {
+      if (el === wslRow) return { display: 'flex', flexDirection: 'row' };
+      if (el === footer || el === sidebar) return { display: 'flex', flexDirection: 'column' };
+      return { display: 'block', flexDirection: 'row' };
+    },
+    addEventListener() {}, removeEventListener() {},
+    setInterval: () => 1, clearInterval() {}, setTimeout: (fn) => { fn(); return 1; }, clearTimeout() {},
+    requestAnimationFrame: () => 1,
+    MutationObserver: class {
+      constructor(cb) { obsCallback = cb; }
+      observe() {}
+      disconnect() {}
+    },
+    console
+  };
+  sandbox.window = sandbox;
+  sandbox.top = sandbox;
+  vm.createContext(sandbox);
+  vm.runInContext(`const __AG_BOOT_PAYLOAD__ = globalThis.__AG_BOOT_PAYLOAD__;\n${code}`, sandbox);
+  await new Promise((r) => setImmediate(r));
+
+  const quotaEl = fakeDoc.getElementById('ag-quota');
+  assert.ok(quotaEl, '#ag-quota must mount');
+  assert.equal(quotaEl.parentElement, footer, '#ag-quota must mount inside the vertical flex-col footer, not the horizontal WSL row');
+  assert.equal(quotaEl.nextElementSibling, wslRow, '#ag-quota must sit directly above the horizontal settings/WSL row');
+  assert.equal(wslRow.children.length, 2, 'Horizontal settings/WSL row children must remain untouched');
+  assert.equal(insertBeforeCalls, 1, '#ag-quota should be inserted once into vertical footer');
+
+  if (obsCallback) obsCallback();
+  await new Promise((r) => setImmediate(r));
+  assert.equal(quotaEl.parentElement, footer);
+  assert.equal(quotaEl.nextElementSibling, wslRow);
+  assert.equal(insertBeforeCalls, 1, 'checkDomAndModel must recognize hoisted target without remount thrashing');
+
+  for (const fn of sandbox.__ag_cleanup_fns) fn();
+});

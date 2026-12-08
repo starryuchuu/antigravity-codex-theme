@@ -514,7 +514,7 @@ test('H5: ssh-remote and prompt-suggest survive child.stdin EPIPE errors and ssh
     restartGraceMs: 20,
     stopKillTimeoutMs: 50
   });
-  engine.syncState();
+  engine.syncState({ eagerStart: true });
   assert.ok(agyChild);
   assert.doesNotThrow(() => agyChild.stdin.emit('error', Object.assign(new Error('EPIPE'), { code: 'EPIPE' })));
   engine.stop();

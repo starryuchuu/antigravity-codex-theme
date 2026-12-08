@@ -35,7 +35,14 @@
       const CONV_VIEW_SELECTOR = '[data-testid="conversation-view"]';
       const USER_MSG_SELECTOR = '[data-testid="user-message-content"], .agy-user-bubble';
       const MAX_DISMISSED_CACHE = 64;
-      const INFLIGHT_TIMEOUT_MS = 35000;
+      const MAX_BG_GENERATING_CACHE = 32;
+      const ASSISTANT_MAX_CHARS = 1400;
+      const ASSISTANT_HEAD_CHARS = 400;
+      const ASSISTANT_TAIL_CHARS = 1000;
+      const TRIVIAL_REPLY_MAX_CHARS = 24;
+      const TRIVIAL_ACK_RE =
+        /^(?:ok|okay|done|sure|got it|understood|noted|thanks|thank you|thx|好的|好哒|收到|明白|明白了|了解|知道了|完成|已完成|搞定|已搞定|谢谢|感谢|嗯|嗯嗯)$/i;
+      const INFLIGHT_TIMEOUT_MS = 90000;
       const RETRY_BACKOFF_MS = 2500;
       const CASCADE_PLACEHOLDER_RE =
         /^(?:conversation|new|draft|empty|none|null|undefined|unknown|placeholder|default|pending)$/i;
@@ -47,7 +54,9 @@
       let isComposing = false;
       let isAccepting = false;
       let scanTimer = null;
+      let fastReconcileRafId = null;
       const paneStates = new Map();
+      const backgroundGenerating = new Map();
       const dismissedFingerprints = new Set();
       const createdOverlays = new Set();
       const pendingRafs = new Set();
@@ -68,6 +77,52 @@
         }
       }
 
+      function getBackgroundGeneratingKey(pane) {
+        if (!pane || !isValidCascadeId(pane.cascadeId) || !pane.scopeKey) return '';
+        return pane.scopeKey;
+      }
+
+      function trackBackgroundGenerating(bgKey, baselineFp) {
+        if (!bgKey) return;
+        const effectiveBaseline = backgroundGenerating.has(bgKey)
+          ? backgroundGenerating.get(bgKey)
+          : baselineFp || '';
+        backgroundGenerating.delete(bgKey);
+        backgroundGenerating.set(bgKey, effectiveBaseline);
+        if (backgroundGenerating.size > MAX_BG_GENERATING_CACHE) {
+          const oldest = backgroundGenerating.keys().next().value;
+          backgroundGenerating.delete(oldest);
+        }
+      }
+
+      function truncateAssistantText(text) {
+        if (!text || text.length <= ASSISTANT_MAX_CHARS) return text;
+        let headEnd = ASSISTANT_HEAD_CHARS;
+        const lastHeadCode = text.charCodeAt(headEnd - 1);
+        if (lastHeadCode >= 0xd800 && lastHeadCode <= 0xdbff) {
+          headEnd -= 1;
+        }
+        let tailStart = text.length - ASSISTANT_TAIL_CHARS;
+        const firstTailCode = text.charCodeAt(tailStart);
+        if (firstTailCode >= 0xdc00 && firstTailCode <= 0xdfff) {
+          tailStart += 1;
+        }
+        return `${text.slice(0, headEnd)}\n...\n${text.slice(tailStart)}`;
+      }
+
+      function isTrivialAssistantReply(text) {
+        const trimmed = String(text || '').trim();
+        if (!trimmed) return true;
+        if (/[?？]/.test(trimmed)) return false;
+        if (trimmed.length > TRIVIAL_REPLY_MAX_CHARS) return false;
+        const normalized = trimmed
+          .replace(/[^\p{L}\p{N}\s]+/gu, ' ')
+          .replace(/\s+/g, ' ')
+          .trim();
+        if (!normalized) return true;
+        return TRIVIAL_ACK_RE.test(normalized);
+      }
+
       function createPaneState(scopeKey) {
         return {
           scopeKey: scopeKey || '',
@@ -80,7 +135,10 @@
           retryAfterMs: 0,
           retryCount: 0,
           retryTimer: null,
-          wasGenerating: false
+          wasGenerating: false,
+          seenIdleFingerprint: '',
+          awaitingReply: false,
+          armedFingerprint: ''
         };
       }
 
@@ -144,6 +202,16 @@
         if (clearInflight) {
           clearInflightState(state);
         }
+      }
+
+      function resetPaneScopeState(state, nextScopeKey) {
+        if (!state) return;
+        state.scopeKey = nextScopeKey || '';
+        clearPaneState(state, { clearInflight: true });
+        state.wasGenerating = false;
+        state.seenIdleFingerprint = '';
+        state.awaitingReply = false;
+        state.armedFingerprint = '';
       }
 
       function prunePaneStates(panes) {
@@ -627,7 +695,13 @@
         for (let i = rawAssistantNodes.length - 1; i >= 0; i--) {
           const el = rawAssistantNodes[i];
           if (!belongsToPane(el, pane)) continue;
-          if (el.closest && el.closest(USER_MSG_SELECTOR + ', [data-lexical-editor="true"]')) {
+          if (
+            el.closest &&
+            el.closest(USER_MSG_SELECTOR + ', [data-lexical-editor="true"], [data-testid="markdown-code-block-preview"]')
+          ) {
+            continue;
+          }
+          if (el.parentElement && el.parentElement.closest && el.parentElement.closest('[data-markdown-root]')) {
             continue;
           }
           if (!isVisibleNode(el)) continue;
@@ -666,7 +740,7 @@
           conversationId: pane.conversationId,
           scopeKey: pane.scopeKey,
           lastUser: lastUser.slice(-600),
-          lastAssistant: lastAssistant.slice(-1400)
+          lastAssistant: truncateAssistantText(lastAssistant)
         };
       }
 
@@ -678,23 +752,52 @@
 
       function reconcilePaneState(pane, state) {
         const scopeChanged = Boolean(state.scopeKey && pane.scopeKey && state.scopeKey !== pane.scopeKey);
-        state.scopeKey = pane.scopeKey;
-
         if (scopeChanged) {
-          clearPaneState(state, { clearInflight: true });
+          resetPaneScopeState(state, pane.scopeKey);
+        } else {
+          state.scopeKey = pane.scopeKey;
         }
 
+        const bgKey = getBackgroundGeneratingKey(pane);
         if (pane.generating) {
+          if (bgKey && backgroundGenerating.has(bgKey) && !state.seenIdleFingerprint) {
+            state.seenIdleFingerprint = backgroundGenerating.get(bgKey);
+          }
+          trackBackgroundGenerating(bgKey, state.seenIdleFingerprint);
           state.wasGenerating = true;
+          state.awaitingReply = false;
+          state.armedFingerprint = '';
           clearPaneState(state, { clearInflight: true });
           return;
         }
 
+        const justFinished = state.wasGenerating;
         state.wasGenerating = false;
         const turn = pane.turn;
         if (!turn) {
+          if (justFinished || state.seenIdleFingerprint) {
+            state.awaitingReply = true;
+          }
+          state.armedFingerprint = '';
           clearPaneState(state, { clearInflight: true });
           return;
+        }
+
+        const hadBgGenerating = Boolean(bgKey && backgroundGenerating.has(bgKey));
+        const bgBaseline = hadBgGenerating ? backgroundGenerating.get(bgKey) : '';
+        if (hadBgGenerating) {
+          backgroundGenerating.delete(bgKey);
+        }
+
+        const shouldArm =
+          (justFinished && turn.fingerprint !== state.seenIdleFingerprint) ||
+          (hadBgGenerating && turn.fingerprint !== bgBaseline) ||
+          (state.awaitingReply && turn.fingerprint !== state.seenIdleFingerprint);
+
+        state.seenIdleFingerprint = turn.fingerprint;
+        state.awaitingReply = false;
+        if (shouldArm) {
+          state.armedFingerprint = turn.fingerprint;
         }
 
         if (state.currentFingerprint && state.currentFingerprint !== turn.fingerprint) {
@@ -764,6 +867,12 @@
           turn.fingerprint === state.inflightFingerprint ||
           (state.retryFingerprint === turn.fingerprint && state.retryAfterMs > Date.now())
         ) {
+          return;
+        }
+        if (isTrivialAssistantReply(turn.lastAssistant)) {
+          state.currentFingerprint = turn.fingerprint;
+          state.currentSuggestion = '';
+          clearRetryState(state);
           return;
         }
         if (typeof window.__agRequestPromptSuggestion !== 'function') return;
@@ -982,16 +1091,64 @@
           return false;
         }
 
+        const fp = state.currentFingerprint;
         const text = state.currentSuggestion;
-        markDismissed(state.currentFingerprint);
         state.currentSuggestion = '';
         syncOverlays(panes);
-        return insertTextIntoLexical(editor, text, () => {
+        const started = insertTextIntoLexical(editor, text, (inserted) => {
+          if (disposed) return;
+          if (inserted) {
+            markDismissed(fp);
+          } else if (
+            paneStates.get(editor) === state &&
+            state.currentFingerprint === fp &&
+            !state.currentSuggestion
+          ) {
+            state.currentSuggestion = text;
+          }
           syncOverlays();
         });
+        if (!started) {
+          state.currentSuggestion = text;
+          syncOverlays(panes);
+        }
+        return started;
+      }
+
+      function cancelScheduledFastReconcile() {
+        if (fastReconcileRafId === null) return;
+        const rafId = fastReconcileRafId;
+        fastReconcileRafId = null;
+        pendingRafs.delete(rafId);
+        try {
+          if (typeof cancelAnimationFrame === 'function') cancelAnimationFrame(rafId);
+        } catch {}
+      }
+
+      function scheduleFastReconcile() {
+        if (disposed || fastReconcileRafId !== null) return;
+        if (typeof requestAnimationFrame !== 'function') {
+          reconcileAllPanesFast();
+          return;
+        }
+        let rafId = null;
+        let settled = false;
+        rafId = requestAnimationFrame(() => {
+          settled = true;
+          if (rafId !== null) pendingRafs.delete(rafId);
+          if (fastReconcileRafId === rafId || rafId === null) {
+            fastReconcileRafId = null;
+          }
+          reconcileAllPanesFast();
+        });
+        if (!settled) {
+          fastReconcileRafId = rafId;
+          pendingRafs.add(rafId);
+        }
       }
 
       function reconcileAllPanesFast() {
+        cancelScheduledFastReconcile();
         if (disposed) return;
         const panes = discoverPanes();
         prunePaneStates(panes);
@@ -1000,8 +1157,7 @@
           const state = paneStates.get(pane.editor);
           if (!paneNeedsFastReconcile(state)) continue;
           if (state.scopeKey && pane.scopeKey && state.scopeKey !== pane.scopeKey) {
-            state.scopeKey = pane.scopeKey;
-            clearPaneState(state, { clearInflight: true });
+            resetPaneScopeState(state, pane.scopeKey);
             continue;
           }
           evaluatePane(pane);
@@ -1011,6 +1167,7 @@
       }
 
       function tick() {
+        cancelScheduledFastReconcile();
         if (disposed) return;
         const panes = discoverPanes();
         prunePaneStates(panes);
@@ -1022,6 +1179,7 @@
           reconcilePaneState(pane, state);
           if (pane.generating || !pane.turn) continue;
           if (
+            pane.turn.fingerprint === state.armedFingerprint &&
             pane.turn.fingerprint !== state.currentFingerprint &&
             !dismissedFingerprints.has(pane.turn.fingerprint)
           ) {
@@ -1170,7 +1328,7 @@
           ? new MutationObserver((records) => {
               if (disposed || isOwnOverlayMutation(records)) return;
               if (!isEditorOnlyMutation(records) && needsFastReconcile()) {
-                reconcileAllPanesFast();
+                scheduleFastReconcile();
               }
               scheduleTick(280);
             })
@@ -1236,6 +1394,7 @@
           clearTimeout(scanTimer);
           scanTimer = null;
         }
+        cancelScheduledFastReconcile();
         for (const rafId of pendingRafs) {
           try {
             if (typeof cancelAnimationFrame === 'function') cancelAnimationFrame(rafId);
@@ -1260,6 +1419,7 @@
           clearRetryState(st);
         }
         paneStates.clear();
+        backgroundGenerating.clear();
         dismissedFingerprints.clear();
         for (const ov of createdOverlays) {
           if (ov.parentElement) ov.parentElement.removeAttribute(HAS_SUGGESTION_ATTR);

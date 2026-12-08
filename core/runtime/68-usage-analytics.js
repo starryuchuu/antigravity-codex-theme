@@ -1,4 +1,4 @@
-/** Part 68: Local usage analytics inside Settings (v7 Codex Color Multi-Chart). */
+/** Part 68: Usage analytics inside Settings. */
   function usageAnalyticsShare(pct) {
     const value = Number(pct) || 0;
     return value > 0 && value < 0.1 ? '<0.1%' : value.toFixed(1).replace(/\.0$/, '') + '%';
@@ -65,7 +65,7 @@
     };
   }
 
-  function createUsageAnalyticsPane({ root, request, isZhUi, openChat }) {
+  function createUsageAnalyticsPane({ root, request, isZhUi, openChat, sshHosts }) {
     const t = (en, zh) => isZhUi() ? zh : en;
     const locale = () => isZhUi() ? 'zh-CN' : 'en-US';
     const esc = (str) => String(str ?? '').replace(/[&<>"']/g, (c) => ({
@@ -85,6 +85,7 @@
     };
 
     const state = {
+      host: '',
       range: '7d',
       filters: { model: '', project: '', effort: '', source: '' },
       selectedDay: '',
@@ -220,10 +221,10 @@
       ];
       const opts = result?.filterOptions || { models: [], projects: [], efforts: [] };
       const allLabel = t('All', '全部');
-      function pillSelect(control, label, items, curVal, mapLabel) {
+      function pillSelect(control, label, items, curVal, mapLabel, emptyLabel = allLabel) {
         const list = curVal && !items.includes(curVal) ? [curVal, ...items] : items;
         return '<label class="ag-ua-filter-pill' + (curVal ? ' is-active' : '') + '"><span>' + esc(label) +
-          '</span><select data-ua-control="' + control + '" aria-label="' + esc(label) + '"><option value="">' + esc(allLabel) + '</option>' +
+          '</span><select data-ua-control="' + control + '" aria-label="' + esc(label) + '"><option value="">' + esc(emptyLabel) + '</option>' +
           list.map((k) => '<option value="' + esc(k) + '"' + (k === curVal ? ' selected' : '') + '>' + esc(mapLabel ? mapLabel(k) : k) + '</option>').join('') +
           '</select><span class="ag-ua-chev" aria-hidden="true">⌄</span></label>';
       }
@@ -232,6 +233,7 @@
       return '<div class="ag-ua-filterbar"><div class="ag-ua-range-group" role="group" aria-label="' + t('Time range', '时间范围') + '">' +
         ranges.map(([key, name]) => '<button type="button" data-ua-action="range" data-ua-value="' + key + '" aria-pressed="' + (state.range === key) + '">' + esc(name) + '</button>').join('') +
         '</div>' +
+        (sshHosts.length ? pillSelect('host', t('Host', '主机'), sshHosts, state.host, null, t('Local', '本机')) : '') +
         pillSelect('filter-model', t('Model', '模型'), opts.models || [], state.filters.model) +
         pillSelect('filter-project', t('Project', '项目'), opts.projects || [], state.filters.project, (id) => projectLabel(id, store)) +
         pillSelect('filter-effort', t('Effort', '强度'), opts.efforts || [], state.filters.effort, effortLabel) +
@@ -680,7 +682,7 @@
           '<span class="ag-ua-detail-acts">' +
           '<button type="button" class="is-acc" data-ua-action="filter-chat" data-ua-value="' + esc(item.chatId) + '">' +
             (state.logChatId === item.chatId ? t('Show all chats', '查看全部对话') : t('Only this chat', '只看此对话请求')) + '</button>' +
-          '<button type="button" data-ua-action="open" data-ua-value="' + esc(item.chatId) + '">' + t('Open chat →', '打开对话 →') + '</button>' +
+          (state.host ? '' : '<button type="button" data-ua-action="open" data-ua-value="' + esc(item.chatId) + '">' + t('Open chat →', '打开对话 →') + '</button>') +
           '</span></div></div>';
     }
 
@@ -695,9 +697,13 @@
       const logs = result?.logs || { items: [], totalMatched: 0, totalAll: 0, errorCount: 0, slowCount: 0, page: 1, pageSize: 20, totalPages: 1 };
       const startIdx = logs.totalMatched > 0 ? (logs.page - 1) * logs.pageSize + 1 : 0;
       const endIdx = Math.min(logs.totalMatched, logs.page * logs.pageSize);
-      const placeholder = t('Filter by chat, model, project or error…', '筛选对话、模型、项目或报错…');
+      const placeholder = state.host
+        ? t('Filter by chat ID, model, project or error code…', '筛选对话 ID、模型、项目或错误码…')
+        : t('Filter by chat, model, project or error…', '筛选对话、模型、项目或报错…');
       const rows = logs.items.map((item) => {
-        const info = usageAnalyticsChatInfo({ id: item.chatId, projectId: item.projectId, fallbackTitle: item.fallbackTitle }, store, t('Untitled chat', '未命名对话'), isZhUi());
+        const info = state.host
+          ? { title: t('Chat ', '对话 ') + item.chatId.slice(0, 8), workspace: '' }
+          : usageAnalyticsChatInfo({ id: item.chatId, projectId: item.projectId, fallbackTitle: item.fallbackTitle }, store, t('Untitled chat', '未命名对话'), isZhUi());
         const ws = info.workspace || projectLabel(item.projectId, store);
         const projChat = ws ? ws + ' · ' + info.title : info.title;
         const isErr = Boolean(item.errCode || item.errMsg);
@@ -761,10 +767,14 @@
     function notice() {
       if (loading && !result) {
         return '<div class="ag-ua-notice ag-ua-skeleton" role="status">' +
-          t('Building local usage index… First scan may take a few seconds on large histories.', '正在构建本地用量索引… 历史对话较多时首次扫描可能需要几秒钟。') + '</div>';
+          (state.host ? t('Reading usage from ', '正在读取远程用量 · ') + esc(state.host) + '…'
+            : t('Building local usage index… First scan may take a few seconds on large histories.', '正在构建本地用量索引… 历史对话较多时首次扫描可能需要几秒钟。')) + '</div>';
       }
       if (!loading && !result?.ok) {
-        return '<div class="ag-ua-notice" role="status">' + t('Local usage could not be read. Try refreshing.', '暂时无法读取本地用量，请刷新重试。') + '</div>';
+        return '<div class="ag-ua-notice" role="status">' +
+          (state.host ? t('Could not read usage from ', '暂时无法读取远程用量 · ') + esc(state.host) +
+            t('. Check the SSH connection and refresh.', '。请检查 SSH 连接后刷新。')
+            : t('Local usage could not be read. Try refreshing.', '暂时无法读取本地用量，请刷新重试。')) + '</div>';
       }
       if (result && result.sqliteAvailable === false) {
         return '<div class="ag-ua-notice" role="status">' +
@@ -774,8 +784,11 @@
       const ss = result?.scanStats;
       if (ss && ss.totalDbs > 0 && ss.failedDbs >= ss.totalDbs) {
         return '<div class="ag-ua-notice" role="status">' +
-          t('Local conversation databases could not be parsed (' + ss.failedDbs + '/' + ss.totalDbs + '). Antigravity may have updated its schema or locked the files — try refreshing.',
-            '未能解析本地会话数据库（' + ss.failedDbs + '/' + ss.totalDbs + '），可能是 Antigravity 更新了数据结构或文件正被占用，请稍后刷新重试。') + '</div>';
+          (state.host
+            ? t('Remote conversation databases could not be parsed (' + ss.failedDbs + '/' + ss.totalDbs + '). Try refreshing.',
+              '未能解析远程会话数据库（' + ss.failedDbs + '/' + ss.totalDbs + '），请稍后刷新重试。')
+            : t('Local conversation databases could not be parsed (' + ss.failedDbs + '/' + ss.totalDbs + '). Antigravity may have updated its schema or locked the files — try refreshing.',
+              '未能解析本地会话数据库（' + ss.failedDbs + '/' + ss.totalDbs + '），可能是 Antigravity 更新了数据结构或文件正被占用，请稍后刷新重试。')) + '</div>';
       }
       return '';
     }
@@ -784,8 +797,8 @@
       const ss = result?.scanStats;
       if (!ss || !ss.failedDbs || ss.failedDbs >= ss.totalDbs) return '';
       return '<div class="ag-ua-notice" role="status">' +
-        t('Skipped ' + ss.failedDbs + ' of ' + ss.totalDbs + ' local databases (locked or unrecognized schema).',
-          '已跳过 ' + ss.failedDbs + ' / ' + ss.totalDbs + ' 个无法读取或结构不兼容的本地会话库。') + '</div>';
+        t('Skipped ' + ss.failedDbs + ' of ' + ss.totalDbs + (state.host ? ' remote' : ' local') + ' databases (locked or unrecognized schema).',
+          '已跳过 ' + ss.failedDbs + ' / ' + ss.totalDbs + ' 个无法读取或结构不兼容的' + (state.host ? '远程' : '本地') + '会话库。') + '</div>';
     }
 
     let tooltip = null, tooltipTarget = null;
@@ -890,11 +903,12 @@
       const searchActive = document.activeElement?.getAttribute?.('data-ua-control') === 'log-search';
       const selStart = searchActive ? document.activeElement.selectionStart : null;
       const bodyNotice = notice();
+      const quota = state.host ? '' : quotaStrip();
       const mainBody = bodyNotice
-        ? quotaStrip() + bodyNotice
+        ? quota + bodyNotice
         : partialScanBanner() +
           kpiRow(result.kpis) +
-          quotaStrip() +
+          quota +
           '<div class="ag-ua-grid-2">' + trendCard() + heatmapCard() + '</div>' +
           '<div class="ag-ua-grid-2">' +
             donutCard('model', t('Models', '模型分布'), 'cpu', store) +
@@ -934,19 +948,21 @@
       return out;
     }
 
-    async function refresh() {
+    async function refresh(reuseRemote = false) {
       if (destroyed) return;
       const current = ++ticket;
       loading = true;
       if (!result) render();
       try {
         const payload = {
+          host: state.host,
+          reuseRemoteSnapshot: Boolean(reuseRemote && state.host),
           range: state.range,
           filters: { ...state.filters },
           selectedDay: state.selectedDay,
           logFilter: state.logFilter,
           logSearch: state.logSearch,
-          logChatIds: state.logSearch ? matchingReduxChatIds(state.logSearch) : [],
+          logChatIds: !state.host && state.logSearch ? matchingReduxChatIds(state.logSearch) : [],
           logChatId: state.logChatId,
           logPage: state.logPage,
           logPageSize: state.logPageSize
@@ -995,7 +1011,7 @@
         state.logChatId = '';
         state.logPage = 1;
         expandedLog = '';
-        refresh();
+        refresh(true);
         return;
       }
       if (action === 'toggle-filter') {
@@ -1006,7 +1022,7 @@
             state.filters[fk] = state.filters[fk] === fv ? '' : fv;
             state.logPage = 1;
             expandedLog = '';
-            refresh();
+            refresh(true);
           }
         }
         return;
@@ -1016,28 +1032,28 @@
         state.selectedDay = '';
         state.logPage = 1;
         expandedLog = '';
-        refresh();
+        refresh(true);
         return;
       }
       if (action === 'day') {
         state.selectedDay = state.selectedDay === value ? '' : value;
         state.logPage = 1;
         expandedLog = '';
-        refresh();
+        refresh(true);
         return;
       }
       if (action === 'log-filter') {
         state.logFilter = value;
         state.logPage = 1;
         expandedLog = '';
-        refresh();
+        refresh(true);
         return;
       }
       if (action === 'filter-chat') {
         state.logChatId = state.logChatId === value ? '' : value;
         state.logPage = 1;
         expandedLog = '';
-        refresh();
+        refresh(true);
         return;
       }
       if (action === 'log-page') {
@@ -1045,7 +1061,7 @@
         if (nextPage !== state.logPage) {
           state.logPage = nextPage;
           expandedLog = '';
-          refresh();
+          refresh(true);
         }
       }
     }
@@ -1058,20 +1074,33 @@
       if (clamped !== state.logPage) {
         state.logPage = clamped;
         expandedLog = '';
-        refresh();
+        refresh(true);
       }
     }
 
     function onChange(event) {
       const control = event.target.getAttribute?.('data-ua-control');
       if (!control) return;
+      if (control === 'host') {
+        state.host = event.target.value;
+        state.filters = { model: '', project: '', effort: '', source: '' };
+        state.selectedDay = '';
+        state.logSearch = '';
+        state.logChatId = '';
+        state.logPage = 1;
+        expandedLog = '';
+        result = null;
+        clearTimeout(searchTimer);
+        refresh();
+        return;
+      }
       if (control === 'log-page-size') {
         const nextSize = Math.min(100, Math.max(10, Number(event.target.value) || 20));
         if (nextSize !== state.logPageSize) {
           state.logPageSize = nextSize;
           state.logPage = 1;
           expandedLog = '';
-          refresh();
+          refresh(true);
         }
         return;
       }
@@ -1085,7 +1114,7 @@
         state.filters[key] = event.target.value || '';
         state.logPage = 1;
         expandedLog = '';
-        refresh();
+        refresh(true);
       }
     }
 
@@ -1094,7 +1123,7 @@
       state.logSearch = event.target.value || '';
       state.logPage = 1;
       clearTimeout(searchTimer);
-      searchTimer = setTimeout(() => { searchTimer = null; refresh(); }, 160);
+      searchTimer = setTimeout(() => { searchTimer = null; refresh(true); }, 160);
     }
 
     function onKey(event) {
@@ -1165,7 +1194,7 @@
       }
       const reqId = 'usage-' + Date.now() + '-' + (++sequence);
       return new Promise((resolve) => {
-        const timer = setTimeout(() => reply(reqId, { ok: false, error: 'timeout' }), 30000);
+        const timer = setTimeout(() => reply(reqId, { ok: false, error: 'timeout' }), options.host ? 120000 : 30000);
         pending.set(reqId, { resolve, timer });
         try {
           window.__agRequestUsageAnalytics(JSON.stringify({ ...options, reqId }));
@@ -1264,7 +1293,15 @@
       root.id = 'ag-analytics-pane';
       right.setAttribute('data-ag-analytics-right-pane', '1');
       right.appendChild(root);
-      pane = createUsageAnalyticsPane({ root, request, closeSettings, isZhUi: () => Boolean(MODULES.i18n), openChat });
+      const rawSshHosts = MODULES.sshRemote && Array.isArray(boot.userConfig?.sshHosts) ? boot.userConfig.sshHosts : [];
+      const sshHosts = Array.from(
+        new Set(
+          rawSshHosts
+            .map(host => String(host || '').trim())
+            .filter(host => host && !host.startsWith('-') && /^[a-zA-Z0-9_@][a-zA-Z0-9._:@-]{0,127}$/.test(host))
+        )
+      );
+      pane = createUsageAnalyticsPane({ root, request, isZhUi: () => Boolean(MODULES.i18n), openChat, sshHosts });
       sidebar.addEventListener('click', deactivate, true);
       nav.addEventListener('click', activate);
       if (openRequested) nav.click();

@@ -1,7 +1,7 @@
 # 修复说明（P0 / P1 安全与稳定性加固）
 
 分支：`fix/p0-p1-security-stability`  
-基线版本：`v1.5.0`（已同步上游 `d741d53`）
+基线版本：`v1.5.5`（已同步上游 `fcc9575`）
 
 本次变更针对 `antigravity-codex-theme` 的 Daemon 后端、Installer/CLI/系统服务、以及注入式 Runtime 进行了全面代码审查与 **P0（Critical + 核心安全 High）+ P1（稳定性、原子替换与卸载完整度）** 加固，并新增 **20 项回归测试**。
 
@@ -58,8 +58,8 @@
   - `core/installer/manifest.mjs`：`verifyCoreIntegrity()` 改为严格只读（内存计算 LF 哈希，不再覆写磁盘文件），增加 `coreDir` 路径穿越与软链包含校验及安全的 JSON/schema 校验。
   - `install.mjs`：`runUninstall()` 用 `try/finally` 确保 `user/config.json` 必定恢复，为 `daemon --once` 增加 10s 超时并清理孤儿 wrapper 脚本。
 
-### 9. 同步上游 `v1.4.5` / `v1.5.0` 与新增 `--manual` 纯手动免杀软安装模式
-- **安全适配**：将 `v1.4.5` 新增的 `__agRequestActivityPreviews` 与 `v1.5.0` 新增的 `__agRequestUsageAnalytics` CDP 绑定统一纳入 `canUsePrivilegedBindings()` 权限门控；在 `runUninstall()` 中为 `usage-analytics` 缓存目录清理增加可注入的 `cacheDir` 参数；修复 `tests/usage-analytics.test.mjs` 在 Windows 下 `t.after` FIFO 清理顺序导致的 SQLite 句柄 `EPERM`；并重建包含 `topLevel` SHA-256 的 `v1.5.0` 清单。
+### 9. 同步上游 `v1.4.5` – `v1.5.5` 与新增 `--manual` 纯手动免杀软安装模式
+- **安全适配**：将 `v1.4.5` 新增的 `__agRequestActivityPreviews` 与 `v1.5.0` / `v1.5.2` 新增的 `__agRequestUsageAnalytics`（含 SSH 远端用量查询）CDP 绑定统一纳入 `canUsePrivilegedBindings()` 权限门控；在 `v1.5.5` 合并中保留移除 `'theme-patch'` 过宽查杀规则、保留 `prompt-suggest.mjs` 的 `stdin`/`stdout`/`stderr` 错误监听并适配其惰性待机（`eagerStart: true`）行为；在 `runUninstall()` 中为 `usage-analytics` 缓存目录清理增加可注入的 `cacheDir` 参数；修复 `tests/usage-analytics.test.mjs` 在 Windows 下 `t.after` FIFO 清理顺序导致的 SQLite 句柄 `EPERM`；并重建包含 `topLevel` SHA-256 的 `v1.5.5` 清单。
 - **`--manual` 模式**：`install.mjs install --manual`（及 `update --manual`）支持纯手动免杀软安装——仅原子同步 `core/`、文档与配置并关闭 `cdpAutoRelaunch`，自动清理既有开机自启（注册表 / 计划任务 / `.vbs` / LaunchAgent / systemd）、wrapper 脚本与快捷方式补丁，不启动后台常驻进程（仅执行一次 `daemon --once` 即时刷新）。
 
 ---
@@ -67,7 +67,7 @@
 ## 三、测试与验证
 
 - **语法与拼接校验**：`npm run check` — **PASS**（退出码 0）。
-- **单元测试**：`npm test` — **204 项测试：203 通过 / 0 失败 / 1 跳过**（唯一跳过项为 Windows 主机缺少 `python3` 的远端脚本实测用例）。
+- **单元测试**：`npm test` — **249 项测试：247 通过 / 0 失败 / 2 跳过**（跳过项为 Windows 主机缺少 `python3` 的远端脚本与 SSH 用量实测用例）。
 - **新增与更新的测试文件**：
   - `tests/daemon-security-p0-p1.test.mjs`（C1 / C2 / H1 / H3 / H4 / H5 / H6 / 原子替换 / SSH 停止竞态）
   - `tests/installer-p0-p1.test.mjs`（C2 / H1 / H2 / H3 / H4 / 只读 `verifyCoreIntegrity` 与穿越防护 / 原子替换 / `uninstall` `finally` 恢复）

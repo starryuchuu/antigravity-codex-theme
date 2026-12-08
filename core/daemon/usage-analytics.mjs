@@ -1,4 +1,4 @@
-/** Read-only, local calendar day & per-request rollups of conversation usage. */
+/** Read-only calendar day & per-request rollups of conversation usage. */
 import fs from 'node:fs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
@@ -16,12 +16,15 @@ const STEP_FIELDS = ['userTurns', 'toolCalls', 'compactions', 'errorSteps', 'mod
 const DETAIL_FIELDS = [...TOKEN_FIELDS, 'thinkTok', 'calls', 'durSec', 'streamSum', 'streamOutTok'];
 const STEP_NAMES = { 14: 'userTurns', 15: 'modelSteps', 17: 'errorSteps', 23: 'compactions', 101: 'toolCalls', 132: 'toolCalls' };
 const SLOW_REQ_SEC = 15;
+const SSH_BATCH_SIZE = 16;
 
 const dict = () => Object.create(null);
 const zeros = fields => Object.fromEntries(fields.map(field => [field, 0]));
 const percent = (part, whole) => whole > 0 ? 100 * part / whole : 0;
 const blankTotals = () => ({ ...zeros(SUM_FIELDS), maxCtxSeen: 0, maxCtxLimit: 0 });
 const blankDay = () => ({ ...blankTotals(), ...zeros(STEP_FIELDS), byModel: dict(), byEffort: dict() });
+const scanStats = () => ({ totalDbs: 0, parsedDbs: 0, cachedDbs: 0, failedDbs: 0, scanMs: 0 });
+const decodeHex = hex => Buffer.from(hex ?? '', 'hex');
 
 export function formatLocalDayKey(ms) {
   const d = new Date(ms);
@@ -121,34 +124,68 @@ function firstUserTitle(db, cutoff) {
   return '';
 }
 
-function readRollup(db, sig, mtimeMs, selfId, presentIds, retentionCutoffMs = 0) {
+function readLocalRollup(db, sig, mtimeMs, selfId, presentIds, retentionCutoffMs) {
   const tables = new Set(db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all().map(row => row.name));
   const trajectoryType = tables.has('trajectory_meta')
     ? db.prepare('SELECT trajectory_type FROM trajectory_meta LIMIT 1').get()?.trajectory_type ?? 4 : 4;
   const metadata = tables.has('trajectory_metadata_blob')
     ? db.prepare('SELECT data FROM trajectory_metadata_blob LIMIT 1').get()?.data : null;
+  const parentRefs = tables.has('parent_references')
+    ? db.prepare('SELECT data FROM parent_references ORDER BY rowid').all().map(row => row.data) : [];
+  const steps = db.prepare('SELECT idx, step_type, metadata FROM steps WHERE step_type IN (14, 15, 17, 23, 101, 132) AND idx > ? ORDER BY idx');
+  const generations = db.prepare('SELECT idx, data FROM gen_metadata ORDER BY idx');
+  return readRollup({
+    trajectoryType,
+    metadata,
+    referenceBlobs: parentRefs,
+    stepsAfter: function* (cutoff) {
+      for (const { idx, step_type, metadata } of steps.iterate(cutoff)) {
+        yield [idx, step_type, extractStepStartMs(metadata)];
+      }
+    },
+    generations: generations.iterate(),
+    titleAfter: cutoff => firstUserTitle(db, cutoff)
+  }, sig, mtimeMs, selfId, presentIds, retentionCutoffMs);
+}
+
+function readRemoteRollup(snapshot, sig, mtimeMs, selfId, presentIds, retentionCutoffMs) {
+  return readRollup({
+    trajectoryType: snapshot.trajectoryType,
+    metadata: decodeHex(snapshot.metadata),
+    referenceBlobs: snapshot.parentRefs.map(decodeHex),
+    stepsAfter: function* (cutoff) {
+      for (const [idx, kind, meta] of snapshot.steps) {
+        if (idx > cutoff) yield [idx, kind, extractStepStartMs(decodeHex(meta))];
+      }
+    },
+    generations: (function* () {
+      for (const [idx, data] of snapshot.generations) yield { idx, data: decodeHex(data) };
+    })(),
+    titleAfter: () => ''
+  }, sig, mtimeMs, selfId, presentIds, retentionCutoffMs);
+}
+
+function readRollup({ trajectoryType, metadata, referenceBlobs, stepsAfter, generations, titleAfter },
+  sig, mtimeMs, selfId, presentIds, retentionCutoffMs) {
   const proto = parseProto(metadata || []);
   const ts = parseProto(proto.get(2) || []);
   const createdMs = ts.get(1) > 0 ? ts.get(1) * 1000 + Math.floor((ts.get(2) || 0) / 1e6) : mtimeMs;
   const parentRefs = [];
-  if (tables.has('parent_references')) {
-    for (const { data } of db.prepare('SELECT data FROM parent_references ORDER BY rowid').iterate()) {
-      const ref = parseProto(data || []);
-      const refCascadeId = stringField(ref, 6).toLowerCase();
-      // Protobuf omits scalar zero, which is a valid fork at the first step.
-      const forkStepIdx = ref.get(2) ?? 0;
-      if (UUID.test(refCascadeId) && Number.isSafeInteger(forkStepIdx) && forkStepIdx >= 0)
-        parentRefs.push({ refCascadeId, forkStepIdx });
-    }
+  for (const data of referenceBlobs) {
+    const ref = parseProto(data || []);
+    const refCascadeId = stringField(ref, 6).toLowerCase();
+    // Protobuf omits scalar zero, which is a valid fork at the first step.
+    const forkStepIdx = ref.get(2) ?? 0;
+    if (UUID.test(refCascadeId) && Number.isSafeInteger(forkStepIdx) && forkStepIdx >= 0)
+      parentRefs.push({ refCascadeId, forkStepIdx });
   }
   const dedupCutoffStepIdx = foreignParentCutoff(parentRefs, selfId, presentIds);
   const rootCascadeId = stringField(proto, 6).toLowerCase();
   const fallbackTitle = trajectoryType === 4 && (!rootCascadeId || rootCascadeId === selfId)
-    ? firstUserTitle(db, dedupCutoffStepIdx) : '';
+    ? titleAfter(dedupCutoffStepIdx) : '';
   const identity = { sig, trajectoryType, createdMs, projectId: stringField(proto, 18),
     parentCascadeId: stringField(proto, 5).toLowerCase(), rootCascadeId, subagentKind: proto.get(17) || 0,
     parentRefs, dedupCutoffStepIdx, fallbackTitle };
-  const rows = db.prepare('SELECT idx, data FROM gen_metadata ORDER BY idx ASC').iterate();
   const totals = blankTotals();
   const daily = dict();
   const byModel = dict();
@@ -157,12 +194,10 @@ function readRollup(db, sig, mtimeMs, selfId, presentIds, retentionCutoffMs = 0)
   const requests = [];
   let lastActiveMs = 0;
   const stepTimes = [];
-  for (const row of db.prepare('SELECT idx, metadata FROM steps WHERE step_type = 15 AND metadata IS NOT NULL AND idx > ? ORDER BY idx ASC').iterate(dedupCutoffStepIdx)) {
-    const ms = extractStepStartMs(row.metadata);
-    if (ms > 0) stepTimes.push([row.idx, ms]);
-  }
-  for (const row of db.prepare('SELECT step_type, COUNT(*) AS cnt FROM steps WHERE step_type IN (14, 15, 17, 23, 101, 132) AND idx > ? GROUP BY step_type').all(dedupCutoffStepIdx)) {
-    counts[STEP_NAMES[row.step_type]] += row.cnt;
+  const steps = [...stepsAfter(dedupCutoffStepIdx)];
+  for (const [idx, kind, ms] of steps) {
+    if (kind === 15 && ms > 0) stepTimes.push([idx, ms]);
+    counts[STEP_NAMES[kind]]++;
   }
   function dayAt(ms) {
     lastActiveMs = Math.max(lastActiveMs, ms);
@@ -170,7 +205,7 @@ function readRollup(db, sig, mtimeMs, selfId, presentIds, retentionCutoffMs = 0)
     day.lastActiveMs = Math.max(day.lastActiveMs || 0, ms);
     return day;
   }
-  for (const row of rows) {
+  for (const row of generations) {
     const p = parseGenMetadataRow(row);
     if (p.maxStepIdx >= 0 && p.maxStepIdx <= dedupCutoffStepIdx) continue;
     if (!p.ctx && !p.outTok && !p.totDur) continue;
@@ -213,9 +248,8 @@ function readRollup(db, sig, mtimeMs, selfId, presentIds, retentionCutoffMs = 0)
     }
   }
   // Attribute each step to its timestamp, falling back to nearby model activity.
-  for (const row of db.prepare('SELECT idx, step_type, metadata FROM steps WHERE step_type IN (14, 15, 17, 23, 101, 132) AND idx > ?').iterate(dedupCutoffStepIdx)) {
-    const ms = extractStepStartMs(row.metadata) || timestampAt(stepTimes, row.idx, createdMs);
-    dayAt(ms)[STEP_NAMES[row.step_type]]++;
+  for (const [idx, kind, ms] of steps) {
+    dayAt(ms || timestampAt(stepTimes, idx, createdMs))[STEP_NAMES[kind]]++;
   }
   if (!lastActiveMs) return { ...identity, empty: true, lastActiveMs: createdMs };
   return { ...identity, lastActiveMs, ...counts, totals, byModel, byEffort, daily, requests };
@@ -876,6 +910,17 @@ export function createUsageAnalyticsReader({ getDatabaseSync, cacheFile = null }
   let cacheTimezone;
   let dirty = false;
   let queue = Promise.resolve();
+  let remoteTimezone;
+  const remoteEntries = new Map();
+  const remoteSnapshots = new Map();
+  const remoteScans = new Map();
+  function syncRemoteTimezone() {
+    const localTimezone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+    if (remoteTimezone === localTimezone) return;
+    remoteTimezone = localTimezone;
+    remoteEntries.clear();
+    remoteSnapshots.clear();
+  }
   function load() {
     const localTimezone = Intl.DateTimeFormat().resolvedOptions().timeZone;
     if (entries && cacheTimezone === localTimezone) return;
@@ -913,7 +958,7 @@ export function createUsageAnalyticsReader({ getDatabaseSync, cacheFile = null }
     const start = Date.now();
     const nowMs = Number.isFinite(opts?.nowMs) && !Number.isNaN(new Date(opts.nowMs).getTime()) ? opts.nowMs : Date.now();
     const retentionCutoffMs = nowMs - REQUEST_RETENTION_DAYS * 86400000;
-    const stats = { totalDbs: 0, parsedDbs: 0, cachedDbs: 0, failedDbs: 0, scanMs: 0 };
+    const stats = scanStats();
     const DatabaseSync = getDatabaseSync?.();
     const result = [];
     if (DatabaseSync && dir) {
@@ -948,7 +993,7 @@ export function createUsageAnalyticsReader({ getDatabaseSync, cacheFile = null }
             const db = new DatabaseSync(filename, { readOnly: true, timeout: 150 });
             try {
               db.exec('BEGIN');
-              entry = readRollup(db, sig, st.mtimeMs, id, presentIds, retentionCutoffMs);
+              entry = readLocalRollup(db, sig, st.mtimeMs, id, presentIds, retentionCutoffMs);
             } finally { db.close(); }
             entries.set(filename, entry);
             dirty = true;
@@ -972,11 +1017,100 @@ export function createUsageAnalyticsReader({ getDatabaseSync, cacheFile = null }
     stats.scanMs = Date.now() - start;
     return summarize(result, opts, Boolean(DatabaseSync), stats);
   }
+
+  async function scanRemote(host, request, nowMs) {
+    const start = Date.now();
+    syncRemoteTimezone();
+    const list = await request({ usage: 'list' });
+    if (!list?.dbs) throw new Error('ssh-unavailable');
+    const stats = scanStats();
+    stats.totalDbs = list.dbs.length;
+    const previous = remoteEntries.get(host) ?? new Map();
+    const current = new Map();
+    const present = new Set(list.dbs.map(([cid]) => cid.toLowerCase()));
+    const changed = [];
+    const retentionCutoffMs = nowMs - REQUEST_RETENTION_DAYS * 86400000;
+    for (const [cid, sig, mtimeMs] of list.dbs) {
+      const id = cid.toLowerCase();
+      const entry = previous.get(id);
+      if (entry?.sig === sig && entry.dedupCutoffStepIdx === foreignParentCutoff(entry.parentRefs, id, present)) {
+        if (entry.requests?.[0]?.ms < retentionCutoffMs) {
+          entry.requests = entry.requests.filter(req => req.ms >= retentionCutoffMs);
+        }
+        current.set(id, entry);
+        stats.cachedDbs++;
+      } else {
+        changed.push({ cid, id, sig, mtimeMs });
+      }
+    }
+    let completed = false;
+    try {
+      for (let i = 0; i < changed.length; i += SSH_BATCH_SIZE) {
+        const batch = changed.slice(i, i + SSH_BATCH_SIZE);
+        const response = await request({ usage: 'read', cids: batch.map(({ cid }) => cid) });
+        if (!response?.snapshots) throw new Error('ssh-unavailable');
+        for (const [index, { id, sig, mtimeMs }] of batch.entries()) {
+          const snapshot = response.snapshots[index];
+          if (!snapshot) {
+            stats.failedDbs++;
+            continue;
+          }
+          try {
+            current.set(id, readRemoteRollup(snapshot, sig, mtimeMs, id, present, retentionCutoffMs));
+            stats.parsedDbs++;
+          } catch {
+            stats.failedDbs++;
+          }
+        }
+        await yieldToDaemon();
+      }
+      completed = true;
+    } finally {
+      if (completed || stats.parsedDbs > 0) remoteEntries.set(host, current);
+    }
+    stats.scanMs = Date.now() - start;
+    const result = { entries: [...present].flatMap(id => current.has(id) ? [[id, current.get(id)]] : []), stats };
+    remoteSnapshots.set(host, result);
+    return result;
+  }
+
   return {
     getUsageAnalytics(dir, opts = {}) {
       const pending = queue.then(() => query(dir, opts || {}));
       queue = pending.catch(() => {});
       return pending;
+    },
+    async getRemoteUsageAnalytics(host, request, opts = {}) {
+      syncRemoteTimezone();
+      let pending = remoteScans.get(host);
+      if (!pending && opts?.reuseRemoteSnapshot && remoteSnapshots.has(host)) {
+        const cached = remoteSnapshots.get(host);
+        return summarize(cached.entries, opts, true, {
+          ...cached.stats,
+          cachedDbs: cached.entries.length,
+          parsedDbs: 0,
+          scanMs: 0
+        });
+      }
+      if (!pending) {
+        const nowMs = Number.isFinite(opts?.nowMs) && !Number.isNaN(new Date(opts.nowMs).getTime()) ? opts.nowMs : Date.now();
+        pending = scanRemote(host, request, nowMs).finally(() => remoteScans.delete(host));
+        remoteScans.set(host, pending);
+      }
+      const { entries, stats } = await pending;
+      return summarize(entries, opts, true, stats);
+    },
+    syncRemoteHosts(allowedHosts = []) {
+      if (remoteEntries.size === 0 && remoteSnapshots.size === 0) return;
+      const allowed = new Set(
+        Array.isArray(allowedHosts) ? allowedHosts.map(h => String(h || '').trim()).filter(Boolean) : []
+      );
+      for (const host of [...remoteEntries.keys()]) {
+        if (!allowed.has(host)) remoteEntries.delete(host);
+      }
+      for (const host of [...remoteSnapshots.keys()]) {
+        if (!allowed.has(host)) remoteSnapshots.delete(host);
+      }
     }
   };
 }

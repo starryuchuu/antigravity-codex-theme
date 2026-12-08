@@ -179,7 +179,7 @@ test('sanitizeConfigPatch validates whitelisted fields and preserves untouched c
   assert.equal(rejected.promptSuggestionModel, 'gemini-4-neon-xhigh');
 });
 
-test('openAllowlistedExternalLink only opens hardcoded github and feedback URLs', () => {
+test('openAllowlistedExternalLink only opens hardcoded github, feedback, and agyDocs URLs', () => {
   const calls = [];
   const fakeExec = (cmd, args) => calls.push({ cmd, args });
 
@@ -196,11 +196,16 @@ test('openAllowlistedExternalLink only opens hardcoded github and feedback URLs'
     args: ['url.dll,FileProtocolHandler', ALLOWED_EXTERNAL_LINKS.feedback]
   });
 
+  const docs = openAllowlistedExternalLink('agyDocs', { execFileFn: fakeExec, platform: 'linux' });
+  assert.equal(docs.ok, true);
+  assert.equal(docs.url, ALLOWED_EXTERNAL_LINKS.agyDocs);
+  assert.deepEqual(calls[2], { cmd: 'xdg-open', args: [ALLOWED_EXTERNAL_LINKS.agyDocs] });
+
   for (const bad of ['https://evil.example', 'toString', '__proto__', '']) {
     const res = openAllowlistedExternalLink(bad, { execFileFn: fakeExec, platform: 'darwin' });
     assert.equal(res.ok, false);
   }
-  assert.equal(calls.length, 2, 'non-allowlisted keys must never invoke OS launcher');
+  assert.equal(calls.length, 3, 'non-allowlisted keys must never invoke OS launcher');
 });
 
 test('60-i18n-engine translates dynamic quota-exhausted banners while preserving model names', () => {
@@ -1048,6 +1053,9 @@ function createSettingsUiHarness({ initialCache, existingBootSeq = 0 } = {}) {
     },
     __agGetSettingsState: (raw) => {
       bindingCalls.push({ name: '__agGetSettingsState', payload: JSON.parse(raw) });
+    },
+    __agOpenExternalUrl: (raw) => {
+      bindingCalls.push({ name: '__agOpenExternalUrl', payload: JSON.parse(raw) });
     }
   };
   sandbox.window = sandbox;
@@ -1055,7 +1063,7 @@ function createSettingsUiHarness({ initialCache, existingBootSeq = 0 } = {}) {
   vm.createContext(sandbox);
 
   const mount = (bootVersion, opts = {}) => {
-    const { coreHash = '', daemonBootId = '', enabled = true, modules = {} } = opts;
+    const { coreHash = '', daemonBootId = '', enabled = true, modules = {}, platform = 'darwin' } = opts;
     const mergedMods = Object.assign(
       { theme: false, i18n: false, metrics: false, promptSuggestions: false, deadlockHealer: false, zoomShortcuts: false },
       modules
@@ -1064,7 +1072,7 @@ function createSettingsUiHarness({ initialCache, existingBootSeq = 0 } = {}) {
       version: bootVersion,
       coreHash,
       daemonBootId,
-      platform: 'darwin',
+      platform,
       enabled,
       cssText: '',
       customCss: '',
@@ -1692,6 +1700,328 @@ test('75-settings-ui groups settings by domain and hides dependent sub-options f
   h.clickInPane('#ag-s-fonts-toggle');
   assert.match(h.getPaneHtml(), /id="ag-s-fonts-toggle"[^>]*aria-expanded="true"/, 'Clicking toggle expands typography panel');
   h.cleanup();
+});
+
+test('75-settings-ui shows missing agy CLI pill when OFF and platform install notice with copy, docs link & re-detect when ON', async () => {
+  const flushMicrotasks = () => new Promise((resolve) => setImmediate(resolve));
+
+  // 1. macOS + ZH UI: switch OFF + available:false -> missing pill, banner hidden
+  const hZh = createSettingsUiHarness();
+  const copied = [];
+  hZh.sandbox.navigator.clipboard = {
+    writeText: async (txt) => {
+      copied.push(txt);
+    }
+  };
+  hZh.mount('1.5.3-stable-agy-zh', {
+    platform: 'darwin',
+    modules: { i18n: true, promptSuggestions: false }
+  });
+  const initReq = hZh.bindingCalls.find((c) => c.name === '__agGetSettingsState');
+  assert.ok(initReq);
+  hZh.sandbox.__ag_on_settings_state(initReq.payload.reqId, {
+    ok: true,
+    config: { modules: { i18n: true, promptSuggestions: false } },
+    agyStatus: { available: false, running: false, starting: false, ready: false, warmed: false, activeModel: '' }
+  });
+  await flushMicrotasks();
+  let html = hZh.getPaneHtml();
+  assert.match(html, /class="ag-s-worker-pill" data-status="missing">[\s\S]*?未检测到 agy/);
+  assert.doesNotMatch(html, /id="ag-s-agy-missing-banner"/, 'Install notice stays collapsed while promptSuggestions is OFF');
+  assert.doesNotMatch(html, /id="ag-s-sw-suggest"[^>]*disabled/, 'Switch must remain toggleable even when agy is missing');
+
+  // 2. Toggle switch ON + available:false -> expanded install banner with macOS/Linux command, copy, docs link & re-detect
+  hZh.bindingCalls.length = 0;
+  hZh.clickInPane('#ag-s-manual-refresh');
+  const onReq = hZh.bindingCalls.find((c) => c.name === '__agGetSettingsState');
+  assert.ok(onReq);
+  hZh.sandbox.__ag_on_settings_state(onReq.payload.reqId, {
+    ok: true,
+    config: { modules: { i18n: true, promptSuggestions: true } },
+    agyStatus: { available: false, running: false, starting: false, ready: false, warmed: false, activeModel: '' }
+  });
+  await flushMicrotasks();
+  html = hZh.getPaneHtml();
+  assert.match(html, /id="ag-s-agy-missing-banner"/);
+  assert.ok(html.includes('curl -fsSL https://antigravity.google/cli/install.sh | bash'));
+  assert.ok(html.includes('AGY_BIN'));
+  assert.ok(html.includes('data-ext-link="agyDocs"'));
+  assert.ok(html.includes('https://antigravity.google/docs/getting-started'));
+
+  // Copy command button writes exact command and arms 1600ms reset timer
+  hZh.clickInPane('#ag-s-copy-agy-cmd');
+  await flushMicrotasks();
+  assert.deepEqual(copied, ['curl -fsSL https://antigravity.google/cli/install.sh | bash']);
+  assert.ok(
+    Array.from(hZh.activeTimers.values()).some((t) => t.ms === 1600),
+    'Copy feedback should arm a 1600ms reset timer'
+  );
+
+  // Docs link routes through allowlisted __agOpenExternalUrl binding
+  const pane = hZh.sandbox.document.getElementById('ag-settings-pane');
+  pane.dispatch('click', {
+    preventDefault() {},
+    stopPropagation() {},
+    detail: 1,
+    target: {
+      closest: (sel) => (sel === 'a[data-ext-link]' ? { getAttribute: (k) => (k === 'data-ext-link' ? 'agyDocs' : null) } : null)
+    }
+  });
+  const extCall = hZh.bindingCalls.find((c) => c.name === '__agOpenExternalUrl');
+  assert.deepEqual(extCall?.payload, { key: 'agyDocs' });
+
+  // Re-detect sends { includeModels: true, refreshModels: true } and clears banner when available becomes true
+  hZh.bindingCalls.length = 0;
+  hZh.clickInPane('#ag-s-recheck-agy');
+  const recheckCall = hZh.bindingCalls.find((c) => c.name === '__agGetSettingsState');
+  assert.equal(recheckCall?.payload?.includeModels, true);
+  assert.equal(recheckCall?.payload?.refreshModels, true);
+  hZh.sandbox.__ag_on_settings_state(recheckCall.payload.reqId, {
+    ok: true,
+    config: { modules: { i18n: true, promptSuggestions: true } },
+    agyStatus: { available: true, running: true, starting: false, ready: false, warmed: false, activeModel: '' }
+  });
+  await flushMicrotasks();
+  html = hZh.getPaneHtml();
+  assert.doesNotMatch(html, /id="ag-s-agy-missing-banner"/, 'Banner must vanish once agy is detected');
+  assert.match(html, /class="ag-s-worker-pill" data-status="warming">[\s\S]*?预热中…/);
+
+  // Cleanup cancels copy feedback timer without leaks
+  hZh.cleanup();
+  assert.ok(
+    hZh.clearedTimers.some((t) => t.ms === 1600),
+    'cleanup must clear pending agyCopyTimer'
+  );
+
+  // 3. Windows + EN UI: renders PowerShell install command and English copy
+  const hWin = createSettingsUiHarness();
+  hWin.mount('1.5.3-stable-agy-win', {
+    platform: 'win32',
+    modules: { i18n: false, promptSuggestions: true }
+  });
+  const winReq = hWin.bindingCalls.find((c) => c.name === '__agGetSettingsState');
+  hWin.sandbox.__ag_on_settings_state(winReq.payload.reqId, {
+    ok: true,
+    config: { modules: { i18n: false, promptSuggestions: true } },
+    agyStatus: { available: false, running: false, starting: false, ready: false, warmed: false, activeModel: '' }
+  });
+  await flushMicrotasks();
+  const winHtml = hWin.getPaneHtml();
+  assert.match(winHtml, /id="ag-s-agy-missing-banner"/);
+  assert.ok(winHtml.includes('irm https://antigravity.google/cli/install.ps1 | iex'));
+  assert.ok(winHtml.includes('Requires Antigravity CLI'));
+  assert.ok(winHtml.includes('Re-detect'));
+  assert.ok(winHtml.includes('Install docs'));
+  hWin.cleanup();
+});
+
+test('parseAgyModelsOutput prefers Gemini 4 Hydrogen as recommended and 75-settings-ui renders actionable error banner for invalid_model/auth', async () => {
+  const flushMicrotasks = () => new Promise((resolve) => setImmediate(resolve));
+  const raw238 = [
+    'gemini-4-neon-low              Gemini 4 Neon (Low)',
+    'gemini-4-neon-high             Gemini 4 Neon (High)',
+    'gemini-4-carbon-low            Gemini 4 Carbon (Low)',
+    'gemini-4-hydrogen-high         Gemini 4 Hydrogen (High)',
+    'gemini-4-hydrogen-low          Gemini 4 Hydrogen (Low)',
+    'gemini-3.8-flash-low           Gemini 3.8 Flash (Low)'
+  ].join('\n');
+  const fams = parseAgyModelsOutput(raw238);
+  assert.equal(fams[0].name, 'Gemini 4 Hydrogen');
+  assert.equal(fams[0].recommended, true);
+  assert.equal(fams[0].defaultEffort, 'Low');
+  assert.equal(fams.find((f) => f.key === 'gemini-3.8-flash')?.recommended, false);
+
+  const h = createSettingsUiHarness();
+  let intervalCalls = 0;
+  h.sandbox.setInterval = () => {
+    intervalCalls += 1;
+    return intervalCalls;
+  };
+  h.mount('1.5.4-stable-agy-err', {
+    platform: 'darwin',
+    modules: { i18n: true, promptSuggestions: true }
+  });
+  const initReq = h.bindingCalls.find((c) => c.name === '__agGetSettingsState');
+  intervalCalls = 0;
+  h.sandbox.__ag_on_settings_state(initReq.payload.reqId, {
+    ok: true,
+    config: {
+      promptSuggestionModel: 'gemini-3.8-flash-low',
+      modules: { i18n: true, promptSuggestions: true }
+    },
+    agyStatus: {
+      available: true,
+      running: false,
+      starting: false,
+      ready: false,
+      warmed: false,
+      activeModel: 'gemini-3.8-flash-low',
+      errorCode: 'invalid_model',
+      lastError: 'invalid model selection: model gemini-3.8-flash-low is not recognized'
+    }
+  });
+  await flushMicrotasks();
+  const html = h.getPaneHtml();
+  assert.match(html, /class="ag-s-worker-pill" data-status="error">[\s\S]*?模型不可用/);
+  assert.match(html, /id="ag-s-agy-error-banner"/);
+  assert.ok(html.includes('gemini-3.8-flash-low'));
+  assert.ok(html.includes('刷新模型'));
+  assert.match(html, /class="ag-s-subrow ag-s-subrow-model"><div class="ag-s-row-info"><div class="ag-s-sub-label">预测模型/);
+  assert.equal(intervalCalls, 0, 'Status polling must pause while worker is halted on invalid_model');
+
+  // Clicking #ag-s-retry-agy on invalid_model requests fresh models & worker retry
+  h.bindingCalls.length = 0;
+  h.clickInPane('#ag-s-retry-agy');
+  const retryCall = h.bindingCalls.find((c) => c.name === '__agGetSettingsState');
+  assert.equal(retryCall?.payload?.includeModels, true);
+  assert.equal(retryCall?.payload?.refreshModels, true);
+
+  // Transient worker_error keeps polling active and retries WITHOUT blocking on agy models
+  intervalCalls = 0;
+  h.sandbox.__ag_on_settings_state(retryCall.payload.reqId, {
+    ok: true,
+    config: {
+      promptSuggestionModel: 'gemini-4-hydrogen-low',
+      modules: { i18n: true, promptSuggestions: true }
+    },
+    agyStatus: {
+      available: true,
+      running: false,
+      starting: false,
+      ready: false,
+      warmed: false,
+      activeModel: 'gemini-4-hydrogen-low',
+      errorCode: 'worker_error',
+      lastError: 'Eligibility check failed: EOF'
+    }
+  });
+  await flushMicrotasks();
+  assert.ok(intervalCalls > 0, 'Transient worker_error must keep polling so auto-recovery updates the panel');
+  h.bindingCalls.length = 0;
+  h.clickInPane('#ag-s-retry-agy');
+  const fastRetry = h.bindingCalls.find((c) => c.name === '__agGetSettingsState');
+  assert.equal(fastRetry?.payload?.includeModels, false, 'Transient worker_error retry should skip slow agy models fetch');
+  assert.equal(fastRetry?.payload?.refreshModels, true);
+  h.cleanup();
+});
+
+test('75-settings-ui renders neutral standby pill without polling when worker sleeps lazily, and shows transparent quota/sleep copy', async () => {
+  const flushMicrotasks = () => new Promise((resolve) => setImmediate(resolve));
+
+  // 1. ZH UI: enabled + available + idle worker -> neutral standby pill, zero 1.5s polling
+  const hZh = createSettingsUiHarness();
+  let zhIntervals = 0;
+  let zhCleared = 0;
+  hZh.sandbox.setInterval = () => {
+    zhIntervals += 1;
+    return zhIntervals;
+  };
+  hZh.sandbox.clearInterval = () => {
+    zhCleared += 1;
+  };
+  hZh.mount('1.5.5-stable-standby-zh', {
+    platform: 'darwin',
+    modules: { i18n: true, promptSuggestions: true }
+  });
+  const initZh = hZh.bindingCalls.find((c) => c.name === '__agGetSettingsState');
+  assert.ok(initZh);
+  zhIntervals = 0;
+  hZh.sandbox.__ag_on_settings_state(initZh.payload.reqId, {
+    ok: true,
+    config: { modules: { i18n: true, promptSuggestions: true } },
+    agyStatus: {
+      available: true,
+      enabled: true,
+      running: false,
+      starting: false,
+      standby: true,
+      ready: false,
+      warmed: false,
+      activeModel: ''
+    }
+  });
+  await flushMicrotasks();
+  let html = hZh.getPaneHtml();
+  assert.match(html, /class="ag-s-worker-pill" data-status="standby">[\s\S]*?按需待命/);
+  assert.doesNotMatch(html, /预热中…/);
+  assert.ok(html.includes('复用当前账号额度'), 'ZH subtitle should disclose account quota reuse');
+  assert.ok(html.includes('按需启动'), 'ZH subtitle should disclose lazy start');
+  assert.ok(html.includes('闲置 12 分钟自动休眠'), 'ZH subtitle should disclose 12-min idle sleep');
+  assert.equal(zhIntervals, 0, 'Must NOT keep 1.5s status polling running while in standby');
+
+  // Actively warming (`starting: true`) resumes warming pill + 1.5s polling
+  hZh.bindingCalls.length = 0;
+  hZh.clickInPane('#ag-s-refresh-models');
+  const warmReq = hZh.bindingCalls.find((c) => c.name === '__agGetSettingsState');
+  hZh.sandbox.__ag_on_settings_state(warmReq.payload.reqId, {
+    ok: true,
+    config: { modules: { i18n: true, promptSuggestions: true } },
+    agyStatus: { available: true, running: false, starting: true, standby: false, ready: false, warmed: false, activeModel: '' }
+  });
+  await flushMicrotasks();
+  assert.match(hZh.getPaneHtml(), /class="ag-s-worker-pill" data-status="warming">[\s\S]*?预热中…/);
+  assert.equal(zhIntervals, 1, 'Warming state must poll status every 1.5s');
+
+  // Transition to warmed stops polling and renders green ready pill
+  hZh.bindingCalls.length = 0;
+  hZh.clickInPane('#ag-s-refresh-models');
+  const readyReq = hZh.bindingCalls.find((c) => c.name === '__agGetSettingsState');
+  const prevCleared = zhCleared;
+  hZh.sandbox.__ag_on_settings_state(readyReq.payload.reqId, {
+    ok: true,
+    config: { modules: { i18n: true, promptSuggestions: true } },
+    agyStatus: { available: true, running: true, starting: false, standby: false, ready: true, warmed: true, activeModel: 'gemini-4-hydrogen-low' }
+  });
+  await flushMicrotasks();
+  assert.match(hZh.getPaneHtml(), /class="ag-s-worker-pill" data-status="ready">[\s\S]*?agy 就绪/);
+  assert.ok(zhCleared > prevCleared, 'Ready state must clear active status poller');
+  assert.equal(zhIntervals, 1, 'Ready state must not re-arm status poller');
+  hZh.cleanup();
+
+  // 2. EN UI: standby pill + transparent English copy + optimistic toggle stays in standby without polling
+  const hEn = createSettingsUiHarness();
+  let enIntervals = 0;
+  hEn.sandbox.setInterval = () => {
+    enIntervals += 1;
+    return enIntervals;
+  };
+  hEn.mount('1.5.5-stable-standby-en', {
+    platform: 'darwin',
+    modules: { i18n: false, promptSuggestions: false }
+  });
+  const initEn = hEn.bindingCalls.find((c) => c.name === '__agGetSettingsState');
+  hEn.sandbox.__ag_on_settings_state(initEn.payload.reqId, {
+    ok: true,
+    config: { modules: { i18n: false, promptSuggestions: false } },
+    agyStatus: { available: true, running: false, starting: false, standby: false, ready: false, warmed: false, activeModel: '' }
+  });
+  await flushMicrotasks();
+  assert.match(hEn.getPaneHtml(), /class="ag-s-worker-pill" data-status="idle">[\s\S]*?Stopped/);
+
+  enIntervals = 0;
+  hEn.bindingCalls.length = 0;
+  hEn.sandbox.__agUpdateSettings = (raw) => {
+    hEn.bindingCalls.push({ name: '__agUpdateSettings', payload: JSON.parse(raw) });
+  };
+  const pane = hEn.sandbox.document.getElementById('ag-settings-pane');
+  const mockSwitch = {
+    checked: true,
+    getAttribute: (k) => (k === 'data-bind-mod' ? 'promptSuggestions' : null)
+  };
+  pane.dispatch('change', {
+    target: {
+      closest: (sel) => (sel === 'input.ag-s-switch[data-bind-mod]' ? mockSwitch : null)
+    }
+  });
+  const updCall = hEn.bindingCalls.find((c) => c.name === '__agUpdateSettings');
+  assert.deepEqual(updCall?.payload?.patch, { modules: { promptSuggestions: true } });
+  html = hEn.getPaneHtml();
+  assert.match(html, /class="ag-s-worker-pill" data-status="standby">[\s\S]*?Standby/);
+  assert.ok(html.includes('current account quota'), 'EN subtitle should disclose account quota reuse');
+  assert.ok(html.includes('on demand'), 'EN subtitle should disclose lazy start');
+  assert.ok(html.includes('12 min idle'), 'EN subtitle should disclose 12-min idle sleep');
+  assert.equal(enIntervals, 0, 'Optimistic toggle ON must stay in standby without starting polling');
+  hEn.cleanup();
 });
 
 test('00-head.js enabled:false sets exact PATCH_VERSION (no -disabled loop) and clears __ag_on_route_change (Global-A)', () => {

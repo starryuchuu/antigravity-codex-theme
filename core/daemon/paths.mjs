@@ -15,7 +15,7 @@ export const CORE_DIR = path.join(ROOT_DIR, 'core');
 export const STYLES_DIR = path.join(CORE_DIR, 'styles');
 export const RUNTIME_DIR = path.join(CORE_DIR, 'runtime');
 export const USER_DIR = path.join(ROOT_DIR, 'user');
-export const BASE_VERSION = '1.5.0';
+export const BASE_VERSION = '1.5.5';
 export const DAEMON_BOOT_ID = `${process.pid}-${crypto.randomBytes(6).toString('hex')}`;
 
 export function parseDaemonCliArgs(argv = process.argv.slice(2)) {
@@ -302,7 +302,7 @@ export function createBundleController({
     contextLimit: 'auto',
     manualContextLimit: 0,
     fallbackContextLimit: 256000,
-    promptSuggestionModel: 'gemini-3.8-flash-low',
+    promptSuggestionModel: 'gemini-4-hydrogen-low',
     modules: {
       theme: true,
       i18n: true,
@@ -463,7 +463,7 @@ export function createBundleController({
     const promptSuggestionModel =
       rawPromptModel && !rawPromptModel.startsWith('-') && /^[a-zA-Z0-9._:/-]+$/.test(rawPromptModel)
         ? rawPromptModel
-        : 'gemini-3.8-flash-low';
+        : 'gemini-4-hydrogen-low';
 
     activeConfig = {
       enabled,

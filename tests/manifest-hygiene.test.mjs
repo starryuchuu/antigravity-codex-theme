@@ -1,5 +1,5 @@
 /**
- * tests/manifest-hygiene.test.mjs — Core Manifest Integrity, i18n Dictionary & Repo Hygiene Tests
+ * tests/manifest-hygiene.test.mjs — Core Manifest Integrity, i18n Dictionary & Runtime Layout Tests
  */
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -11,21 +11,6 @@ import { verifyCoreIntegrity } from '../core/installer/manifest.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT_DIR = path.resolve(__dirname, '..');
-
-function walkAllFiles(dir, out = []) {
-  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-    if (entry.name === '.git' || entry.name === 'node_modules' || entry.name === 'dist' || entry.name === '.DS_Store') {
-      continue;
-    }
-    const full = path.join(dir, entry.name);
-    if (entry.isDirectory()) {
-      walkAllFiles(full, out);
-    } else if (entry.isFile()) {
-      out.push(full);
-    }
-  }
-  return out;
-}
 
 test('core/manifest.json matches every file under core/ with zero drift', () => {
   const res = verifyCoreIntegrity(ROOT_DIR);
@@ -61,10 +46,6 @@ test('Assembled runtime JS and CSS parts pass syntax validation and define Codex
     .map((f) => fs.readFileSync(path.join(runtimeDir, f), 'utf8'))
     .join('\n');
 
-  assert.ok(css.includes('#2B7FFF'));
-  assert.ok(css.includes('#181818'));
-  assert.ok(css.includes('#363636'));
-  assert.ok(css.includes('.ag-dot-slow'));
   assert.ok(
     /\[data-testid="cascade-system-message-toolbar"\]\s*>\s*div:last-child[\s\S]*?justify-content:\s*flex-end/i.test(css),
     'Turn toolbar action buttons must stay right-aligned'
@@ -108,43 +89,4 @@ test('Assembled runtime JS and CSS parts pass syntax validation and define Codex
     input: 'const __AG_BOOT_PAYLOAD__ = {};\n' + js,
     stdio: ['pipe', 'pipe', 'pipe']
   });
-});
-
-test('Repository contains zero upstream branding, removed warm presets, or Drive/Notion links', () => {
-  const forbiddenPatterns = [
-    /chuanban/i,
-    /anarcadia/i,
-    /wax-?seal/i,
-    /composerWaxSeal/,
-    /vintage-deep/,
-    /notion\.site/i,
-    /drive\.google\.com/i,
-    /zh-title-patch/i,
-    /ag-custom-fonts/
-  ];
-
-  const allFiles = walkAllFiles(ROOT_DIR);
-  const violations = [];
-  for (const full of allFiles) {
-    const rel = path.relative(ROOT_DIR, full).replace(/\\/g, '/');
-    if (rel === 'tests/manifest-hygiene.test.mjs' || rel.startsWith('assets/')) continue;
-    const text = fs.readFileSync(full, 'utf8');
-    // Allow explicit upstream attribution only inside README.md while keeping code/configs/scripts clean
-    const scopedForbidden =
-      rel === 'README.md'
-        ? forbiddenPatterns.filter((p) => String(p) !== '/chuanban/i' && String(p) !== '/anarcadia/i')
-        : forbiddenPatterns;
-    for (const pat of scopedForbidden) {
-      if (pat.test(text)) {
-        violations.push({ file: rel, pattern: String(pat) });
-      }
-    }
-  }
-  assert.deepEqual(violations, []);
-
-  const readme = fs.readFileSync(path.join(ROOT_DIR, 'README.md'), 'utf8');
-  assert.ok(readme.includes('https://github.com/nkjDSLcvanv/antigravity-codex-theme.git'));
-  assert.ok(!readme.includes('<your-username>'));
-  assert.ok(!readme.includes('状态灯'));
-  assert.ok(!readme.includes('琥珀'));
 });

@@ -12,6 +12,7 @@ import {
   getNextSkippedTargetEntry,
   isSkippedTargetCoolingDown,
   shouldTriggerImmediateTargetDiscovery,
+  isColdStartTriggerFile,
   createCdpManager
 } from '../core/daemon/cdp-bridge.mjs';
 
@@ -872,6 +873,96 @@ test('createCdpManager ignores foreign apps on fallbackPort (9222) and still tri
     if (manager) manager.closeAll();
     globalThis.WebSocket = OrigWebSocket;
     server.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('isColdStartTriggerFile matches SingletonLock, SingletonSocket, lockfile, and portFile while ignoring runtime noise', () => {
+  assert.equal(isColdStartTriggerFile('SingletonLock'), true);
+  assert.equal(isColdStartTriggerFile('SingletonSocket'), true);
+  assert.equal(isColdStartTriggerFile('lockfile'), true);
+  assert.equal(isColdStartTriggerFile('DevToolsActivePort'), true);
+  assert.equal(isColdStartTriggerFile('custom-port-file', 'custom-port-file'), true);
+  assert.equal(isColdStartTriggerFile(null), true);
+  assert.equal(isColdStartTriggerFile(''), true);
+
+  assert.equal(isColdStartTriggerFile('DIPS-wal'), false);
+  assert.equal(isColdStartTriggerFile('Preferences'), false);
+  assert.equal(isColdStartTriggerFile('Local State'), false);
+  assert.equal(isColdStartTriggerFile('Cookies-journal'), false);
+  assert.equal(isColdStartTriggerFile('TransportSecurity'), false);
+});
+
+test('Idle fs.watch triggers immediate cold-start probe on SingletonLock while ignoring noise and closing cleanly (Issue #33)', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-idle-watch-'));
+  let manager = null;
+  try {
+    let relaunchProbes = 0;
+    const mockRelaunchCtrl = {
+      maybeAutoRelaunchColdStartWithoutCdp() {
+        relaunchProbes += 1;
+        return false;
+      },
+      markCdpAttached() {}
+    };
+    const activeConfig = {
+      enabled: true,
+      channel: 'stable',
+      allowedOrigins: ['https://127.0.0.1'],
+      modules: { theme: true, i18n: false, metrics: false, cdpAutoRelaunch: true },
+      endpoints: [
+        {
+          channel: 'stable',
+          portFile: path.join(tmpDir, 'DevToolsActivePort'),
+          lsLogFile: path.join(tmpDir, 'language_server.log'),
+          fallbackPort: 0,
+          channelInstalled: true,
+          conversationsDir: path.join(tmpDir, 'conversations')
+        }
+      ]
+    };
+    const bundleCtrl = {
+      rebuildBundleIfNeeded: () => false,
+      getState: () => ({
+        activeConfig,
+        cachedInjectScript: 'void 0;',
+        cachedPatchVersion: '1.5.2-test'
+      })
+    };
+
+    manager = createCdpManager({
+      bundleCtrl,
+      metricsReader: null,
+      cdpRelaunchCtrl: mockRelaunchCtrl,
+      hasSqlite: () => false,
+      runOnce: false
+    });
+
+    await manager.sync();
+    assert.equal(relaunchProbes, 1, 'Initial idle sync runs once and arms the directory watcher');
+
+    // Non-launch runtime noise in the same dir must NOT wake up target discovery
+    fs.writeFileSync(path.join(tmpDir, 'DIPS-wal'), 'noise', 'utf8');
+    await new Promise((r) => setTimeout(r, 180));
+    assert.equal(relaunchProbes, 1, 'DIPS-wal noise must be ignored by idle launch watcher');
+
+    // Cold-start SingletonLock creation must trigger an immediate discovery probe well under 2500ms
+    const startedAt = Date.now();
+    fs.writeFileSync(path.join(tmpDir, 'SingletonLock'), 'host-12345', 'utf8');
+    while (relaunchProbes < 2 && Date.now() - startedAt < 1500) {
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    assert.equal(relaunchProbes, 2, 'SingletonLock creation must trigger immediate cold-start relaunch probe');
+
+    // After closeAll(), watcher must be released so subsequent lock/port writes do nothing
+    manager.closeAll();
+    const probesAfterClose = relaunchProbes;
+    await new Promise((r) => setTimeout(r, 300));
+    fs.writeFileSync(path.join(tmpDir, 'DevToolsActivePort'), '9222\n/devtools/browser/test\n', 'utf8');
+    await new Promise((r) => setTimeout(r, 180));
+    assert.equal(relaunchProbes, probesAfterClose, 'Closed manager must not react to subsequent file events');
+  } finally {
+    if (manager) manager.closeAll();
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });

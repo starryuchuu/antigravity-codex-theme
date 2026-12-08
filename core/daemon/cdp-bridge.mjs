@@ -26,7 +26,8 @@ import { createCdpRelaunchController } from './cdp-relaunch.mjs';
 
 export const ALLOWED_EXTERNAL_LINKS = Object.freeze({
   github: 'https://github.com/nkjDSLcvanv/antigravity-codex-theme',
-  feedback: 'https://x.com/shehxuhxjx66088/status/2126138218185965569?a=GTzmV7FcYi2Wj97aJ1U&s=20'
+  feedback: 'https://x.com/shehxuhxjx66088/status/2126138218185965569?a=GTzmV7FcYi2Wj97aJ1U&s=20',
+  agyDocs: 'https://antigravity.google/docs/getting-started'
 });
 
 export function openAllowlistedExternalLink(key, { execFileFn = execFile, platform = process.platform } = {}) {
@@ -100,6 +101,17 @@ function getTargetOriginKey(urlStr) {
   } catch {
     return String(urlStr || '').slice(0, 64);
   }
+}
+
+function sliceTailUtf16(raw, maxChars) {
+  const str = String(raw || '').trim();
+  if (str.length <= maxChars) return str;
+  let start = str.length - maxChars;
+  const code = str.charCodeAt(start);
+  if (code >= 0xdc00 && code <= 0xdfff) {
+    start += 1;
+  }
+  return str.slice(start);
 }
 
 export const SKIPPED_TARGET_BACKOFF_MS = Object.freeze([4000, 10000, 25000]);
@@ -193,6 +205,18 @@ export function shouldTriggerImmediateTargetDiscovery(msg, attachedTargetIds = n
   }
 
   return false;
+}
+
+export function isColdStartTriggerFile(filename, portFileName = 'DevToolsActivePort') {
+  if (filename == null || filename === '') return true;
+  const base = path.basename(String(filename)).toLowerCase();
+  const expectedPort = path.basename(String(portFileName || 'DevToolsActivePort')).toLowerCase();
+  return (
+    base === expectedPort ||
+    base === 'singletonlock' ||
+    base === 'singletonsocket' ||
+    base === 'lockfile'
+  );
 }
 
 const DAEMON_EXTRA_PATTERNS = ['antigravity-font-daemon.mjs', 'antigravity-codex-daemon.mjs'];
@@ -552,6 +576,7 @@ export function createCdpManager({
   const skippedNonHostTargets = new Map();
   const targetMetaMap = new Map();
   const targetThemeModes = new Map();
+  const idleLaunchWatchers = new Map();
   const cdpRelaunchCtrl = customRelaunchCtrl || createCdpRelaunchController();
   const sshRemoteCtrl = createSshRemoteController();
   let isSyncing = false;
@@ -563,17 +588,94 @@ export function createCdpManager({
   let immediateDiscoveryTimer = null;
   let pendingImmediateDiscovery = false;
   let lastFrameAttachedDiscoveryMs = 0;
+  let lastLaunchWatchTriggerMs = 0;
   let closed = false;
   let lastSyncedActivityViewJson = '';
   const TARGET_DISCOVERY_INTERVAL_MS = 12500;
   const FAST_WATCH_INTERVAL_MS = 650;
   const NORMAL_SYNC_INTERVAL_MS = 2500;
   const FRAME_ATTACHED_COOLDOWN_MS = 500;
+  const LAUNCH_WATCH_COOLDOWN_MS = 250;
 
   function clearImmediateDiscoveryTimer() {
     if (immediateDiscoveryTimer) {
       clearTimeout(immediateDiscoveryTimer);
       immediateDiscoveryTimer = null;
+    }
+  }
+
+  function closeIdleLaunchWatchers() {
+    for (const entry of idleLaunchWatchers.values()) {
+      try {
+        entry.watcher.close();
+      } catch {}
+    }
+    idleLaunchWatchers.clear();
+  }
+
+  function syncIdleLaunchWatchers(activeConfig) {
+    if (runOnce || superseded || closed || !activeConfig?.enabled || attachedTargets.size > 0) {
+      closeIdleLaunchWatchers();
+      return;
+    }
+    const desired = new Map();
+    for (const ep of activeConfig.endpoints || []) {
+      if (!ep?.portFile || ep.channelInstalled === false) continue;
+      const dir = path.dirname(ep.portFile);
+      if (!dir) continue;
+      let portNames = desired.get(dir);
+      if (!portNames) {
+        portNames = new Set();
+        desired.set(dir, portNames);
+      }
+      portNames.add(path.basename(ep.portFile));
+    }
+
+    for (const [dir, entry] of idleLaunchWatchers.entries()) {
+      if (!desired.has(dir)) {
+        try {
+          entry.watcher.close();
+        } catch {}
+        idleLaunchWatchers.delete(dir);
+      }
+    }
+
+    for (const [dir, portNames] of desired.entries()) {
+      const existing = idleLaunchWatchers.get(dir);
+      if (existing) {
+        existing.portNames = portNames;
+        continue;
+      }
+      try {
+        if (!fs.existsSync(dir)) continue;
+        const entry = { watcher: null, portNames };
+        const watcher = fs.watch(dir, { persistent: false }, (_eventType, filename) => {
+          if (runOnce || superseded || closed || attachedTargets.size > 0) return;
+          let matched = false;
+          for (const portName of entry.portNames) {
+            if (isColdStartTriggerFile(filename, portName)) {
+              matched = true;
+              break;
+            }
+          }
+          if (!matched) return;
+          const nowMs = Date.now();
+          const minGapMs = filename ? LAUNCH_WATCH_COOLDOWN_MS : 1500;
+          if (nowMs - lastLaunchWatchTriggerMs < minGapMs) return;
+          lastLaunchWatchTriggerMs = nowMs;
+          scheduleImmediateTargetDiscovery(20);
+        });
+        watcher.on('error', () => {
+          if (idleLaunchWatchers.get(dir) === entry) {
+            idleLaunchWatchers.delete(dir);
+          }
+          try {
+            watcher.close();
+          } catch {}
+        });
+        entry.watcher = watcher;
+        idleLaunchWatchers.set(dir, entry);
+      } catch {}
     }
   }
 
@@ -1102,8 +1204,8 @@ export function createCdpManager({
               const fingerprint = String(req?.fingerprint || '').trim();
               const conversationId = String(req?.conversationId || '').trim().slice(0, 128);
               const scopeId = conversationId || (target && target.id ? `target:${target.id}` : '');
-              const lastUser = String(req?.lastUser || '').trim().slice(-600);
-              const lastAssistant = String(req?.lastAssistant || '').trim().slice(-1400);
+              const lastUser = sliceTailUtf16(req?.lastUser, 600);
+              const lastAssistant = sliceTailUtf16(req?.lastAssistant, 1405);
               void (async () => {
                 let out;
                 try {
@@ -1213,7 +1315,11 @@ export function createCdpManager({
               }
               void (async () => {
                 try {
-                  const out = await usageAnalyticsReader.getUsageAnalytics(endpoint.conversationsDir, req);
+                  const host = typeof req.host === 'string' ? req.host.trim() : '';
+                  const out = host
+                    ? await usageAnalyticsReader.getRemoteUsageAnalytics(host, request =>
+                      sshRemoteCtrl.requestUsage?.(host, request, bundleCtrl.getState().activeConfig), req)
+                    : await usageAnalyticsReader.getUsageAnalytics(endpoint.conversationsDir, req);
                   await replyUsageAnalytics(out);
                 } catch (err) {
                   await replyUsageAnalytics({ ok: false, error: err?.message || 'Usage scan failed' });
@@ -1322,7 +1428,7 @@ export function createCdpManager({
                   } catch {}
                   if (promptSuggester && typeof promptSuggester.syncState === 'function') {
                     try {
-                      promptSuggester.syncState();
+                      promptSuggester.syncState({ refreshBin: true });
                     } catch {}
                   }
                   if (sshRemoteCtrl && typeof sshRemoteCtrl.syncState === 'function') {
@@ -1344,14 +1450,38 @@ export function createCdpManager({
                   }
                 }
                 const { activeConfig, cachedPatchVersion } = bundleCtrl.getState();
-                const agyStatus =
-                  promptSuggester && typeof promptSuggester.getStatus === 'function'
-                    ? promptSuggester.getStatus()
-                    : { available: false, running: false, starting: false, ready: false, warmed: false, activeModel: '' };
+                const forceListModels = includeModels && (refreshModels || forceReload);
+                if (
+                  !forceListModels &&
+                  promptSuggester &&
+                  typeof promptSuggester.getStatus === 'function' &&
+                  !promptSuggester.getStatus().available
+                ) {
+                  promptSuggester.getStatus({ refresh: true });
+                }
                 let modelsInfo = null;
                 if (includeModels && promptSuggester && typeof promptSuggester.listModels === 'function') {
                   try {
-                    modelsInfo = await promptSuggester.listModels({ force: refreshModels });
+                    modelsInfo = await promptSuggester.listModels({ force: refreshModels || forceReload });
+                  } catch {}
+                }
+                let agyStatus =
+                  promptSuggester && typeof promptSuggester.getStatus === 'function'
+                    ? promptSuggester.getStatus({ refresh: !includeModels && (refreshModels || forceReload) })
+                    : { available: false, running: false, starting: false, ready: false, warmed: false, activeModel: '' };
+                if (
+                  activeConfig.enabled &&
+                  activeConfig.modules?.promptSuggestions &&
+                  agyStatus.available &&
+                  !agyStatus.running &&
+                  !agyStatus.starting &&
+                  (refreshModels || forceReload) &&
+                  promptSuggester &&
+                  typeof promptSuggester.syncState === 'function'
+                ) {
+                  try {
+                    promptSuggester.syncState({ resetError: true, eagerStart: true });
+                    agyStatus = promptSuggester.getStatus();
                   } catch {}
                 }
                 let installedFonts = null;
@@ -1406,7 +1536,11 @@ export function createCdpManager({
                     : { ok: false, error: 'updateUserConfig unavailable' };
                 if (writeRes.ok) {
                   if (promptSuggester && typeof promptSuggester.syncState === 'function') {
-                    promptSuggester.syncState();
+                    promptSuggester.syncState({
+                      refreshBin: Boolean(patch?.modules?.promptSuggestions),
+                      resetError: Boolean(patch?.modules?.promptSuggestions || patch?.promptSuggestionModel),
+                      eagerStart: false
+                    });
                   }
                   const { activeConfig } = bundleCtrl.getState();
                   if (sshRemoteCtrl && typeof sshRemoteCtrl.syncState === 'function') {
@@ -1535,6 +1669,7 @@ export function createCdpManager({
           targetThemeModes.delete(target.id);
           if (wasAttached && hadAttachedTarget && attachedTargets.size === 0 && !runOnce && !superseded) {
             triggerFastWatch(30000);
+            syncIdleLaunchWatchers(bundleCtrl.getState().activeConfig);
           }
           finishAttach(false);
         };
@@ -1583,11 +1718,15 @@ export function createCdpManager({
       if (!lastSyncedActivityViewJson) {
         lastSyncedActivityViewJson = curActivityViewJson;
       }
+      const sshEnabled = Boolean(activeConfig.enabled && activeConfig.modules?.sshRemote);
       if (sshRemoteCtrl && typeof sshRemoteCtrl.syncState === 'function') {
         sshRemoteCtrl.syncState({
-          enabled: Boolean(activeConfig.enabled && activeConfig.modules?.sshRemote),
+          enabled: sshEnabled,
           sshHosts: activeConfig.sshHosts
         });
+      }
+      if (usageAnalyticsReader && typeof usageAnalyticsReader.syncRemoteHosts === 'function') {
+        usageAnalyticsReader.syncRemoteHosts(sshEnabled ? activeConfig.sshHosts : []);
       }
       if (!activeConfig.enabled) {
         targetThemeModes.clear();
@@ -1763,6 +1902,7 @@ export function createCdpManager({
       }
     } finally {
       isSyncing = false;
+      syncIdleLaunchWatchers(bundleCtrl.getState().activeConfig);
       if (pendingImmediateDiscovery && !runOnce && !superseded && !closed) {
         pendingImmediateDiscovery = false;
         lastTargetDiscoveryMs = 0;
@@ -1775,6 +1915,7 @@ export function createCdpManager({
     closed = true;
     pendingImmediateDiscovery = false;
     clearImmediateDiscoveryTimer();
+    closeIdleLaunchWatchers();
     if (promptSuggester && typeof promptSuggester.stop === 'function') {
       promptSuggester.stop({ terminateAll: true });
     }

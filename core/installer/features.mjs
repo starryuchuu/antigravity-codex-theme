@@ -134,7 +134,7 @@ export const FEATURE_GROUPS = Object.freeze({
   },
   analytics: {
     id: 'analytics',
-    label: '用量与分析（本地用量历史与模型额度，默认关闭）',
+    label: '用量与分析（本机和 SSH 主机的用量历史，默认关闭）',
     defaultEnabled: false,
     configKeys: ['usageAnalytics'],
     sparsePaths: [

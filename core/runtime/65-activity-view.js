@@ -198,10 +198,86 @@
     }
   }
 
+  function formatLocalDateKey(ms) {
+    const d = new Date(ms);
+    const y = d.getFullYear();
+    const m = String(d.getMonth() + 1).padStart(2, '0');
+    const day = String(d.getDate()).padStart(2, '0');
+    return `${y}-${m}-${day}`;
+  }
+
+  function getActivitySectionKey(sec) {
+    if (!sec || typeof sec !== 'object') return 'recent:other';
+    if (sec.kind === 'priority') return 'priority';
+    if (sec.kind === 'pinned') return 'pinned';
+    if (sec.relativeDay === 'earlier' || sec.dayStart === null || sec.dayStart === undefined) {
+      return 'recent:earlier';
+    }
+    if (Number.isFinite(Number(sec.dayStart))) {
+      return 'recent:day:' + formatLocalDateKey(Number(sec.dayStart));
+    }
+    return 'recent:other';
+  }
+
+  function applyActivitySectionOrder(items, orderedIds) {
+    if (!Array.isArray(items) || items.length <= 1 || !Array.isArray(orderedIds) || orderedIds.length === 0) {
+      return items;
+    }
+    const rankMap = new Map();
+    for (let i = 0; i < orderedIds.length; i++) {
+      const id = String(orderedIds[i] || '').trim();
+      if (id && !rankMap.has(id)) rankMap.set(id, i);
+    }
+    if (rankMap.size === 0) return items;
+    const fresh = [];
+    const ranked = [];
+    for (let i = 0; i < items.length; i++) {
+      const it = items[i];
+      if (it && rankMap.has(it.id)) {
+        ranked.push(it);
+      } else {
+        fresh.push(it);
+      }
+    }
+    if (ranked.length <= 1) return fresh.concat(ranked);
+    ranked.sort((a, b) => rankMap.get(a.id) - rankMap.get(b.id));
+    return fresh.concat(ranked);
+  }
+
+  function reorderActivitySectionIds(currentIds, draggedId, targetId, position = 'before') {
+    if (!Array.isArray(currentIds) || !draggedId || !targetId || draggedId === targetId) return null;
+    const list = [];
+    const seen = new Set();
+    for (let i = 0; i < currentIds.length; i++) {
+      const id = String(currentIds[i] || '').trim();
+      if (id && !seen.has(id)) {
+        seen.add(id);
+        list.push(id);
+      }
+    }
+    const fromIdx = list.indexOf(draggedId);
+    if (fromIdx === -1 || list.indexOf(targetId) === -1) return null;
+    const next = list.slice();
+    next.splice(fromIdx, 1);
+    const targetIdx = next.indexOf(targetId);
+    if (targetIdx === -1) return null;
+    const insertIdx = position === 'after' ? targetIdx + 1 : targetIdx;
+    next.splice(insertIdx, 0, draggedId);
+    let changed = false;
+    for (let i = 0; i < list.length; i++) {
+      if (list[i] !== next[i]) {
+        changed = true;
+        break;
+      }
+    }
+    return changed ? next : null;
+  }
+
   function groupActivitySections({
     items = [],
     heldPriorityIds = null,
     clearedReadIds = null,
+    sectionOrderMap = null,
     prefs = AG_ACTIVITY_DEFAULT_PREFS,
     nowMs = Date.now(),
     visibleLimit = 10
@@ -339,6 +415,8 @@
 
     const sections = [];
     const visibleItems = [];
+    const fullSectionIdsByKey = {};
+    const orderMap = sectionOrderMap && typeof sectionOrderMap === 'object' ? sectionOrderMap : null;
     const takeSlice = (arr) => {
       const rem = limit - visibleItems.length;
       if (rem <= 0) return [];
@@ -348,17 +426,25 @@
     };
 
     if (p.showPriority) {
+      const priKey = 'priority';
+      const orderedPriority = applyActivitySectionOrder(sortedPriority, orderMap && orderMap[priKey]);
+      fullSectionIdsByKey[priKey] = orderedPriority.map((it) => it.id);
       sections.push({
+        key: priKey,
         kind: 'priority',
         dayStart: null,
         relativeDay: null,
-        items: takeSlice(sortedPriority)
+        items: takeSlice(orderedPriority)
       });
     }
     if (p.showPinned && pinnedFiltered.length > 0) {
-      const pSlice = takeSlice(pinnedFiltered);
+      const pinKey = 'pinned';
+      const orderedPinned = applyActivitySectionOrder(pinnedFiltered, orderMap && orderMap[pinKey]);
+      fullSectionIdsByKey[pinKey] = orderedPinned.map((it) => it.id);
+      const pSlice = takeSlice(orderedPinned);
       if (pSlice.length > 0) {
         sections.push({
+          key: pinKey,
           kind: 'pinned',
           dayStart: null,
           relativeDay: null,
@@ -370,11 +456,15 @@
     let totalCount = (p.showPriority ? sortedPriority.length : 0) + pinnedFiltered.length;
     for (let i = 0; i < recentGroups.length; i++) {
       const grp = recentGroups[i];
-      totalCount += grp.items.length;
+      const grpKey = getActivitySectionKey(grp);
+      const orderedGrpItems = applyActivitySectionOrder(grp.items, orderMap && orderMap[grpKey]);
+      fullSectionIdsByKey[grpKey] = orderedGrpItems.map((it) => it.id);
+      totalCount += orderedGrpItems.length;
       if (visibleItems.length >= limit) continue;
-      const slice = takeSlice(grp.items);
+      const slice = takeSlice(orderedGrpItems);
       if (slice.length > 0) {
         sections.push({
+          key: grpKey,
           kind: 'recent',
           dayStart: grp.dayStart,
           relativeDay: grp.relativeDay,
@@ -386,6 +476,7 @@
     return {
       sections,
       visibleItems,
+      fullSectionIdsByKey,
       totalCount,
       hasMore: totalCount > visibleItems.length,
       hasHeldReadInPriority,
@@ -445,6 +536,7 @@
       const PREFS_STORAGE_KEY = 'ag-activity-view-prefs-v1';
       const READ_TIMES_STORAGE_KEY = 'ag-activity-read-times-v1';
       const MANUAL_UNREAD_STORAGE_KEY = 'ag-activity-manual-unread-v1';
+      const SECTION_ORDER_STORAGE_KEY = 'ag-activity-section-order-v1';
       const AG_ACTIVITY_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
       const PAGE_STEP = 10;
 
@@ -480,6 +572,11 @@
       let tooltipHideTimer = null;
       let lastRenderSig = '';
       let lastToggleSig = '';
+      let dragState = null;
+      let pendingRenderAfterDrag = false;
+      let lastDragEndAt = 0;
+      let activeInlineRename = false;
+      let pendingRenderAfterRename = false;
 
       function escHtml(s) {
         return String(s || '')
@@ -525,6 +622,45 @@
       }
       let localReadTimes = readJsonStorage(READ_TIMES_STORAGE_KEY, {});
       let manualUnreadMap = readJsonStorage(MANUAL_UNREAD_STORAGE_KEY, {});
+
+      function normalizeSectionOrderMap(raw) {
+        if (!raw || typeof raw !== 'object') return {};
+        const out = {};
+        const dayKeys = [];
+        for (const [k, v] of Object.entries(raw)) {
+          if (!Array.isArray(v) || v.length === 0) continue;
+          const clean = [];
+          const seen = new Set();
+          for (let i = 0; i < v.length; i++) {
+            const id = String(v[i] || '').trim();
+            if (id && !seen.has(id)) {
+              seen.add(id);
+              clean.push(id);
+            }
+          }
+          if (clean.length === 0) continue;
+          if (k.startsWith('recent:day:')) dayKeys.push(k);
+          out[k] = clean;
+        }
+        if (dayKeys.length > 30) {
+          dayKeys.sort();
+          for (let i = 0; i < dayKeys.length - 30; i++) {
+            delete out[dayKeys[i]];
+          }
+        }
+        return out;
+      }
+
+      let sectionOrderMap = normalizeSectionOrderMap(readJsonStorage(SECTION_ORDER_STORAGE_KEY, {}));
+
+      function saveSectionOrderMap(nextMap) {
+        sectionOrderMap = normalizeSectionOrderMap(nextMap);
+        writeJsonStorage(SECTION_ORDER_STORAGE_KEY, sectionOrderMap);
+      }
+
+      function hasCustomSectionOrder() {
+        return Object.keys(sectionOrderMap || {}).length > 0;
+      }
 
       function pruneMapToMax(obj, maxEntries) {
         const keys = Object.keys(obj || {});
@@ -591,6 +727,7 @@
             showPinned: '已置顶',
             showScheduled: '定时任务',
             markAllRead: '全部标为已读',
+            resetOrder: '重置自定义排序',
             clearReadChats: '清除已读对话',
             emptyPriority: '暂无需要关注的对话',
             emptyAll: '暂无符合条件的对话',
@@ -618,6 +755,7 @@
           showPinned: 'Pinned',
           showScheduled: 'Scheduled',
           markAllRead: 'Mark all as read',
+          resetOrder: 'Reset custom order',
           clearReadChats: 'Clear read chats',
           emptyPriority: 'Nothing needs attention',
           emptyAll: 'No matching chats',
@@ -1064,22 +1202,272 @@
         }
       }
 
-      function watchNativeRenameForRow(nativeRow) {
+      function findActivityCard(panel, cid) {
+        if (!panel || !cid || typeof panel.querySelectorAll !== 'function') return null;
+        try {
+          const cards = panel.querySelectorAll('.ag-av-card[data-cascade-id]');
+          for (let i = 0; i < cards.length; i++) {
+            if (cards[i].getAttribute && cards[i].getAttribute('data-cascade-id') === cid) {
+              return cards[i];
+            }
+          }
+        } catch {}
+        return null;
+      }
+
+      function watchNativeRenameForRow(nativeRow, cid = '') {
         clearRenameWatch();
         if (disposed || !nativeRow || typeof MutationObserver !== 'function') return;
         let inRenameMode = false;
         let restoreActivityAfterRename = false;
         let idleExpireTimer = null;
+        let verifyNativeTimer = null;
+        let inlineCleanup = null;
+        let cancelInlineNative = null;
+        let nativeInpCleanup = null;
+        let parentMo = null;
 
-        const stop = () => {
+        const stop = (fromFinish = false) => {
+          const wasInterrupted = !fromFinish && inRenameMode;
+          const hadPending = pendingRenderAfterRename;
+          inRenameMode = false;
+          activeInlineRename = false;
+          pendingRenderAfterRename = false;
           if (idleExpireTimer) {
             clearTimeout(idleExpireTimer);
             idleExpireTimer = null;
           }
+          if (verifyNativeTimer && (!fromFinish || disposed)) {
+            clearTimeout(verifyNativeTimer);
+            verifyNativeTimer = null;
+          }
+          if (wasInterrupted && typeof cancelInlineNative === 'function') {
+            try {
+              cancelInlineNative();
+            } catch {}
+          }
+          cancelInlineNative = null;
+          if (inlineCleanup) {
+            try {
+              inlineCleanup();
+            } catch {}
+            inlineCleanup = null;
+          }
+          if (nativeInpCleanup) {
+            try {
+              nativeInpCleanup();
+            } catch {}
+            nativeInpCleanup = null;
+          }
           try {
             rowMo.disconnect();
           } catch {}
+          if (parentMo) {
+            try {
+              parentMo.disconnect();
+            } catch {}
+            parentMo = null;
+          }
           if (renameWatchCleanup === stop) renameWatchCleanup = null;
+          if (wasInterrupted && hadPending && !disposed && isOpen) {
+            lastRenderSig = '';
+            scheduleRender();
+          }
+        };
+
+        const finishRename = () => {
+          if (!inRenameMode) return;
+          const shouldRestore = restoreActivityAfterRename;
+          restoreActivityAfterRename = false;
+          const hadPending = pendingRenderAfterRename;
+          stop(true);
+          if (shouldRestore && !disposed && !isOpen) {
+            setActivityOpen(true, { preserveSessionState: true });
+          } else if (!disposed && isOpen) {
+            lastRenderSig = '';
+            if (hadPending) {
+              renderNow();
+            } else {
+              scheduleRender();
+            }
+          }
+        };
+
+        const mountInlineRenameProxy = (inp, activityCard, titleEl) => {
+          let settled = false;
+          const proxyInput = document.createElement('input');
+          proxyInput.type = 'text';
+          proxyInput.className = 'ag-av-rename-input';
+          proxyInput.value = typeof inp.value === 'string' && inp.value ? inp.value : String(titleEl.textContent || '').trim();
+          proxyInput.setAttribute('aria-label', isZhUi() ? '重命名对话' : 'Rename conversation');
+
+          const prevDraggable = activityCard.getAttribute ? activityCard.getAttribute('draggable') : null;
+          const prevTitleDisplay = titleEl.style ? titleEl.style.display || '' : '';
+          if (typeof activityCard.setAttribute === 'function') {
+            activityCard.setAttribute('draggable', 'false');
+            activityCard.setAttribute('data-renaming', 'true');
+          }
+          if (titleEl.style) titleEl.style.display = 'none';
+          try {
+            titleEl.parentElement.insertBefore(proxyInput, titleEl);
+          } catch {
+            if (titleEl.style) titleEl.style.display = prevTitleDisplay;
+            return false;
+          }
+
+          const syncToNative = (val) => {
+            try {
+              const proto = typeof HTMLInputElement !== 'undefined' && HTMLInputElement.prototype;
+              const desc = proto ? Object.getOwnPropertyDescriptor(proto, 'value') : null;
+              if (desc && typeof desc.set === 'function') {
+                desc.set.call(inp, val);
+              } else {
+                inp.value = val;
+              }
+              if (typeof inp.dispatchEvent === 'function') {
+                const EvCtor = typeof Event === 'function' ? Event : null;
+                if (EvCtor) inp.dispatchEvent(new EvCtor('input', { bubbles: true }));
+              }
+            } catch {}
+          };
+
+          const dispatchNativeBlur = () => {
+            try {
+              if (typeof inp.dispatchEvent === 'function') {
+                const FocusCtor = typeof FocusEvent === 'function' ? FocusEvent : Event;
+                inp.dispatchEvent(new FocusCtor('focusout', { bubbles: true }));
+                inp.dispatchEvent(new FocusCtor('blur', { bubbles: false }));
+              }
+            } catch {}
+          };
+
+          const dispatchNativeEscape = () => {
+            try {
+              const KbdCtor = typeof KeyboardEvent === 'function' ? KeyboardEvent : Event;
+              if (typeof inp.dispatchEvent === 'function') {
+                inp.dispatchEvent(new KbdCtor('keydown', { key: 'Escape', code: 'Escape', bubbles: true, cancelable: true }));
+              }
+            } catch {}
+          };
+
+          const scheduleNativeUnmountCheck = () => {
+            if (typeof setTimeout !== 'function') return;
+            if (verifyNativeTimer) clearTimeout(verifyNativeTimer);
+            verifyNativeTimer = setTimeout(() => {
+              verifyNativeTimer = null;
+              if (disposed) return;
+              try {
+                const stillInp =
+                  nativeRow.isConnected !== false && nativeRow.querySelector ? nativeRow.querySelector('input') : null;
+                if (stillInp === inp) {
+                  dispatchNativeBlur();
+                }
+              } catch {}
+            }, 60);
+          };
+
+          const commitToNative = (mode) => {
+            const nextVal = proxyInput.value;
+            const needsSync = inp.value !== nextVal;
+            if (needsSync) syncToNative(nextVal);
+            const fireCommit = () => {
+              if (disposed) return;
+              if (mode === 'enter') {
+                try {
+                  const KbdCtor = typeof KeyboardEvent === 'function' ? KeyboardEvent : Event;
+                  if (typeof inp.dispatchEvent === 'function') {
+                    inp.dispatchEvent(new KbdCtor('keydown', { key: 'Enter', code: 'Enter', bubbles: true, cancelable: true }));
+                  }
+                } catch {}
+              } else {
+                dispatchNativeBlur();
+              }
+              scheduleNativeUnmountCheck();
+            };
+            if (needsSync && typeof setTimeout === 'function') {
+              setTimeout(fireCommit, 0);
+            } else {
+              fireCommit();
+            }
+          };
+
+          cancelInlineNative = () => {
+            if (settled) return;
+            settled = true;
+            dispatchNativeEscape();
+            scheduleNativeUnmountCheck();
+          };
+
+          const stopBubble = (ev) => {
+            if (ev && typeof ev.stopPropagation === 'function') ev.stopPropagation();
+          };
+          const onInput = () => {
+            if (!settled) syncToNative(proxyInput.value);
+          };
+          const onKeyDown = (ev) => {
+            stopBubble(ev);
+            if (!ev || settled) return;
+            const isComposing = Boolean(ev.isComposing || ev.keyCode === 229);
+            if (ev.key === 'Enter' && !isComposing) {
+              if (typeof ev.preventDefault === 'function') ev.preventDefault();
+              settled = true;
+              commitToNative('enter');
+              finishRename();
+            } else if (ev.key === 'Escape' && !isComposing) {
+              if (typeof ev.preventDefault === 'function') ev.preventDefault();
+              settled = true;
+              dispatchNativeEscape();
+              scheduleNativeUnmountCheck();
+              finishRename();
+            }
+          };
+          const onBlur = () => {
+            if (settled) return;
+            settled = true;
+            commitToNative('blur');
+            finishRename();
+          };
+
+          proxyInput.addEventListener('click', stopBubble);
+          proxyInput.addEventListener('mousedown', stopBubble);
+          proxyInput.addEventListener('pointerdown', stopBubble);
+          proxyInput.addEventListener('input', onInput);
+          proxyInput.addEventListener('keydown', onKeyDown);
+          proxyInput.addEventListener('blur', onBlur);
+
+          inlineCleanup = () => {
+            try {
+              proxyInput.removeEventListener('click', stopBubble);
+              proxyInput.removeEventListener('mousedown', stopBubble);
+              proxyInput.removeEventListener('pointerdown', stopBubble);
+              proxyInput.removeEventListener('input', onInput);
+              proxyInput.removeEventListener('keydown', onKeyDown);
+              proxyInput.removeEventListener('blur', onBlur);
+            } catch {}
+            try {
+              proxyInput.remove();
+            } catch {}
+            if (titleEl.style) titleEl.style.display = prevTitleDisplay;
+            if (typeof activityCard.removeAttribute === 'function') {
+              activityCard.removeAttribute('data-renaming');
+              if (prevDraggable !== null) activityCard.setAttribute('draggable', prevDraggable);
+              else activityCard.removeAttribute('draggable');
+            }
+          };
+
+          const focusProxy = () => {
+            if (disposed || settled) return;
+            try {
+              if (typeof proxyInput.focus === 'function') proxyInput.focus();
+              if (typeof proxyInput.select === 'function') proxyInput.select();
+            } catch {}
+          };
+          if (typeof requestAnimationFrame === 'function') {
+            requestAnimationFrame(focusProxy);
+          } else {
+            focusProxy();
+          }
+          return true;
         };
 
         const checkRenameInput = () => {
@@ -1094,10 +1482,49 @@
               clearTimeout(idleExpireTimer);
               idleExpireTimer = null;
             }
+            const panel = document.getElementById('ag-activity-view');
+            const targetCid = cid || (nativeRow.getAttribute ? nativeRow.getAttribute('data-cascade-id') : '');
+            const activityCard = isOpen && panel && targetCid ? findActivityCard(panel, targetCid) : null;
+            const titleEl = activityCard && activityCard.querySelector ? activityCard.querySelector('.ag-av-title') : null;
+            if (isOpen && activityCard && titleEl && titleEl.parentElement && mountInlineRenameProxy(inp, activityCard, titleEl)) {
+              activeInlineRename = true;
+              restoreActivityAfterRename = false;
+              return;
+            }
+
+            // Fallback when Activity View card is not mounted: temporarily reveal native sidebar and watch robustly for completion
             restoreActivityAfterRename = isOpen;
             if (isOpen) {
-              // Temporarily reveal native sidebar while preserving pagination & held-read Priority state
               setActivityOpen(false, { preserveSessionState: true });
+            }
+            if (nativeRow.parentElement && typeof MutationObserver === 'function') {
+              try {
+                parentMo = new MutationObserver(() => {
+                  if (inRenameMode && nativeRow.isConnected === false) finishRename();
+                });
+                parentMo.observe(nativeRow.parentElement, { childList: true });
+              } catch {}
+            }
+            const onNativeDone = () => {
+              setTimeout(() => {
+                if (!disposed && inRenameMode) {
+                  const stillInp = nativeRow.isConnected !== false && nativeRow.querySelector ? nativeRow.querySelector('input') : null;
+                  if (!stillInp) finishRename();
+                }
+              }, 30);
+            };
+            const onNativeKeyDown = (ev) => {
+              if (ev && (ev.key === 'Enter' || ev.key === 'Escape')) onNativeDone();
+            };
+            if (typeof inp.addEventListener === 'function') {
+              inp.addEventListener('blur', onNativeDone);
+              inp.addEventListener('keydown', onNativeKeyDown);
+              nativeInpCleanup = () => {
+                try {
+                  inp.removeEventListener('blur', onNativeDone);
+                  inp.removeEventListener('keydown', onNativeKeyDown);
+                } catch {}
+              };
             }
             const focusRename = () => {
               if (disposed) return;
@@ -1114,14 +1541,8 @@
             } else {
               focusRename();
             }
-          } else if (!inp && inRenameMode) {
-            inRenameMode = false;
-            const shouldRestore = restoreActivityAfterRename;
-            restoreActivityAfterRename = false;
-            stop();
-            if (shouldRestore && !disposed && !isOpen) {
-              setActivityOpen(true, { preserveSessionState: true });
-            }
+          } else if ((!inp || nativeRow.isConnected === false) && inRenameMode) {
+            finishRename();
           }
         };
 
@@ -1229,7 +1650,7 @@
         if (nativeRow && typeof nativeRow.dispatchEvent === 'function') {
           ev.preventDefault();
           ev.stopPropagation();
-          watchNativeRenameForRow(nativeRow);
+          watchNativeRenameForRow(nativeRow, cid);
           try {
             const Ctor = typeof MouseEvent === 'function' ? MouseEvent : Event;
             const forwarded = new Ctor('contextmenu', {
@@ -1381,7 +1802,11 @@
               savePrefs(Object.assign({}, prefs, { showScheduled: !prefs.showScheduled }));
             } else if (act === 'restore-defaults') {
               savePrefs(AG_ACTIVITY_DEFAULT_PREFS);
+              saveSectionOrderMap({});
               clearReadChatsInPriority();
+            } else if (act === 'reset-order') {
+              saveSectionOrderMap({});
+              closeOptionsMenu();
             } else if (act === 'mark-all-read') {
               markAllPriorityRead();
               closeOptionsMenu();
@@ -1423,7 +1848,8 @@
         const menu = ensureOptionsMenu();
         if (!menu) return;
         const s = getStrings();
-        const showReset = !isDefaultActivityPrefs(prefs);
+        const hasOrder = hasCustomSectionOrder();
+        const showReset = !isDefaultActivityPrefs(prefs) || hasOrder;
         const unreadCnt = lastGroupedState ? lastGroupedState.eligibleUnreadCount : 0;
 
         const mkCheckRow = (act, label, checked) =>
@@ -1466,7 +1892,14 @@
           '<span>' +
           escHtml(s.markAllRead) +
           '</span>' +
-          '</button>';
+          '</button>' +
+          (hasOrder
+            ? '<button type="button" class="ag-av-menu-item" role="menuitem" data-av-act="reset-order">' +
+              '<span>' +
+              escHtml(s.resetOrder) +
+              '</span>' +
+              '</button>'
+            : '');
       }
 
       function toggleOptionsMenu(anchorBtn) {
@@ -1596,9 +2029,29 @@
           }
           // If Antigravity's sidebar is currently collapsed, expand it so Activity View is visible
           expandSidebarIfCollapsed();
-        } else if (!preserveSessionState) {
-          heldPriorityIds = new Set();
-          clearedReadIds = new Set();
+        } else {
+          dragState = null;
+          pendingRenderAfterDrag = false;
+          const panel = document.getElementById('ag-activity-view');
+          if (panel) {
+            try {
+              panel.removeAttribute('data-dragging');
+              const marked = panel.querySelectorAll
+                ? panel.querySelectorAll('.ag-av-card[data-dragging], .ag-av-card[data-drop-pos]')
+                : [];
+              for (let i = 0; i < marked.length; i++) {
+                marked[i].removeAttribute('data-dragging');
+                marked[i].removeAttribute('data-drop-pos');
+              }
+            } catch {}
+          }
+          if (!preserveSessionState) {
+            clearRenameWatch();
+            activeInlineRename = false;
+            pendingRenderAfterRename = false;
+            heldPriorityIds = new Set();
+            clearedReadIds = new Set();
+          }
         }
 
         if (document.documentElement) {
@@ -1635,7 +2088,8 @@
         open: isOpen,
         prefs: Object.assign({}, prefs),
         visibleLimit,
-        previewCount: previewCache.size
+        previewCount: previewCache.size,
+        sectionOrder: Object.assign({}, sectionOrderMap)
       });
       const ownedGlobals = {
         __ag_toggle_activity_view: toggleActivityView,
@@ -1748,12 +2202,152 @@
             }
             const card = ev.target && ev.target.closest ? ev.target.closest('.ag-av-card[data-cascade-id]') : null;
             if (card) {
+              if (Date.now() - lastDragEndAt < 180) return;
+              if (card.getAttribute && card.getAttribute('data-renaming') === 'true') return;
               ev.preventDefault();
               ev.stopPropagation();
               const cid = card.getAttribute('data-cascade-id');
               const modSec = Number(card.getAttribute('data-mod-sec') || 0);
               navigateToConversation(cid, modSec);
             }
+          });
+          const clearDropIndicators = () => {
+            try {
+              const marked = panel.querySelectorAll ? panel.querySelectorAll('.ag-av-card[data-drop-pos]') : [];
+              for (let i = 0; i < marked.length; i++) {
+                marked[i].removeAttribute('data-drop-pos');
+              }
+            } catch {}
+          };
+          const finishDrag = (forceRender) => {
+            const hadPending = pendingRenderAfterDrag;
+            dragState = null;
+            pendingRenderAfterDrag = false;
+            clearDropIndicators();
+            try {
+              panel.removeAttribute('data-dragging');
+              const draggingCards = panel.querySelectorAll ? panel.querySelectorAll('.ag-av-card[data-dragging]') : [];
+              for (let i = 0; i < draggingCards.length; i++) {
+                draggingCards[i].removeAttribute('data-dragging');
+              }
+            } catch {}
+            if (forceRender || hadPending) {
+              lastRenderSig = '';
+              renderNow();
+            }
+          };
+          panel.addEventListener('dragstart', (ev) => {
+            if (ev.target && ev.target.closest && ev.target.closest('.ag-av-card-action-btn, button, input, textarea')) {
+              if (typeof ev.preventDefault === 'function') ev.preventDefault();
+              return;
+            }
+            const card = ev.target && ev.target.closest ? ev.target.closest('.ag-av-card[data-cascade-id]') : null;
+            if (!card || card.getAttribute('data-renaming') === 'true') return;
+            const cid = card.getAttribute('data-cascade-id');
+            const sectionKey = card.getAttribute('data-section-key');
+            const fullIds =
+              (lastGroupedState &&
+                lastGroupedState.fullSectionIdsByKey &&
+                lastGroupedState.fullSectionIdsByKey[sectionKey]) ||
+              [];
+            if (!cid || !sectionKey || fullIds.length <= 1) {
+              if (typeof ev.preventDefault === 'function') ev.preventDefault();
+              return;
+            }
+            hideTooltip();
+            closeOptionsMenu();
+            dragState = { cid, sectionKey, targetCid: '', position: '' };
+            pendingRenderAfterDrag = false;
+            panel.setAttribute('data-dragging', 'true');
+            card.setAttribute('data-dragging', 'true');
+            try {
+              if (ev.dataTransfer) {
+                ev.dataTransfer.effectAllowed = 'move';
+                if (typeof ev.dataTransfer.setData === 'function') {
+                  ev.dataTransfer.setData('text/plain', cid);
+                }
+              }
+            } catch {}
+          });
+          panel.addEventListener('dragover', (ev) => {
+            if (!dragState) return;
+            const card = ev.target && ev.target.closest ? ev.target.closest('.ag-av-card[data-cascade-id]') : null;
+            if (!card) {
+              clearDropIndicators();
+              dragState.targetCid = '';
+              dragState.position = '';
+              return;
+            }
+            const targetCid = card.getAttribute('data-cascade-id');
+            const targetSection = card.getAttribute('data-section-key');
+            if (!targetCid || targetSection !== dragState.sectionKey || targetCid === dragState.cid) {
+              clearDropIndicators();
+              dragState.targetCid = '';
+              dragState.position = '';
+              return;
+            }
+            if (typeof ev.preventDefault === 'function') ev.preventDefault();
+            try {
+              if (ev.dataTransfer) ev.dataTransfer.dropEffect = 'move';
+            } catch {}
+            let pos = 'before';
+            try {
+              const rect = typeof card.getBoundingClientRect === 'function' ? card.getBoundingClientRect() : null;
+              if (rect && Number.isFinite(ev.clientY) && rect.height > 0) {
+                pos = ev.clientY >= rect.top + rect.height / 2 ? 'after' : 'before';
+              }
+            } catch {}
+            if (dragState.targetCid !== targetCid || dragState.position !== pos) {
+              clearDropIndicators();
+              card.setAttribute('data-drop-pos', pos);
+              dragState.targetCid = targetCid;
+              dragState.position = pos;
+            }
+          });
+          panel.addEventListener('dragleave', (ev) => {
+            if (!dragState) return;
+            const card = ev.target && ev.target.closest ? ev.target.closest('.ag-av-card[data-drop-pos]') : null;
+            if (card && !(ev.relatedTarget && typeof card.contains === 'function' && card.contains(ev.relatedTarget))) {
+              card.removeAttribute('data-drop-pos');
+            }
+          });
+          panel.addEventListener('drop', (ev) => {
+            if (!dragState) return;
+            const card = ev.target && ev.target.closest ? ev.target.closest('.ag-av-card[data-cascade-id]') : null;
+            const targetCid = card ? card.getAttribute('data-cascade-id') : dragState.targetCid;
+            const targetSection = card ? card.getAttribute('data-section-key') : dragState.sectionKey;
+            if (!targetCid || targetSection !== dragState.sectionKey || targetCid === dragState.cid) {
+              finishDrag(false);
+              return;
+            }
+            if (typeof ev.preventDefault === 'function') ev.preventDefault();
+            if (typeof ev.stopPropagation === 'function') ev.stopPropagation();
+            let pos = dragState.position || 'before';
+            try {
+              const rect = card && typeof card.getBoundingClientRect === 'function' ? card.getBoundingClientRect() : null;
+              if (rect && Number.isFinite(ev.clientY) && rect.height > 0) {
+                pos = ev.clientY >= rect.top + rect.height / 2 ? 'after' : 'before';
+              }
+            } catch {}
+            const fullIds =
+              (lastGroupedState &&
+                lastGroupedState.fullSectionIdsByKey &&
+                lastGroupedState.fullSectionIdsByKey[dragState.sectionKey]) ||
+              [];
+            const nextIds = reorderActivitySectionIds(fullIds, dragState.cid, targetCid, pos);
+            lastDragEndAt = Date.now();
+            if (nextIds) {
+              const nextMap = Object.assign({}, sectionOrderMap, { [dragState.sectionKey]: nextIds });
+              saveSectionOrderMap(nextMap);
+              finishDrag(true);
+            } else {
+              finishDrag(false);
+            }
+          });
+          panel.addEventListener('dragend', () => {
+            if (!dragState) return;
+            lastDragEndAt = Date.now();
+            finishDrag(false);
           });
           panel.addEventListener('contextmenu', (ev) => {
             const card = ev.target && ev.target.closest ? ev.target.closest('.ag-av-card[data-cascade-id]') : null;
@@ -1939,6 +2533,7 @@
           items,
           heldPriorityIds,
           clearedReadIds,
+          sectionOrderMap,
           prefs,
           nowMs: Date.now(),
           visibleLimit
@@ -1949,6 +2544,16 @@
 
         const panel = ensurePanelContainer();
         if (!panel) return;
+
+        // Pause DOM replacement while user is actively dragging or renaming inline
+        if (dragState) {
+          pendingRenderAfterDrag = true;
+          return;
+        }
+        if (activeInlineRename) {
+          pendingRenderAfterRename = true;
+          return;
+        }
 
         // Request previews from daemon for currently visible cards (and immediately refresh if modSec advanced)
         if (grouped.visibleItems.length > 0) {
@@ -2055,7 +2660,7 @@
           );
         };
 
-        const renderCardHtml = (it) => {
+        const renderCardHtml = (it, sectionKey, canDrag) => {
           const isCardUnread = it.attentionState === 'unread';
           const unreadTip = isCardUnread ? s.markAsRead : s.markAsUnread;
           const secondaryHtml = it.previewText
@@ -2067,7 +2672,11 @@
               '</span></div>';
 
           return (
-            '<div class="ag-av-card" role="listitem" tabindex="0" data-cascade-id="' +
+            '<div class="ag-av-card" role="listitem" tabindex="0"' +
+            (canDrag ? ' draggable="true"' : '') +
+            ' data-section-key="' +
+            escHtml(sectionKey) +
+            '" data-cascade-id="' +
             escHtml(it.id) +
             '" data-selected="' +
             (it.isSelected ? 'true' : 'false') +
@@ -2139,13 +2748,16 @@
             if (sec.kind === 'priority' && sec.items.length === 0) {
               bodyHtml = '<div class="ag-av-empty">' + escHtml(s.emptyPriority) + '</div>';
             } else {
+              const canDrag = sec.items.length > 1;
               for (let j = 0; j < sec.items.length; j++) {
-                bodyHtml += renderCardHtml(sec.items[j]);
+                bodyHtml += renderCardHtml(sec.items[j], sec.key, canDrag);
               }
             }
             sectionsHtml +=
               '<div class="ag-av-section" data-section-kind="' +
               escHtml(sec.kind) +
+              '" data-section-key="' +
+              escHtml(sec.key) +
               '">' +
               '<div class="ag-av-section-hdr">' +
               '<span class="ag-av-section-title">' +
@@ -2199,8 +2811,21 @@
           return;
         }
         if (isOpen && (ev.key === 'Enter' || ev.key === ' ')) {
-          const card = ev.target && ev.target.closest ? ev.target.closest('.ag-av-card[data-cascade-id]') : null;
-          if (card && !(ev.target && ev.target.closest && ev.target.closest('button'))) {
+          const target = ev.target;
+          const tag = String((target && target.tagName) || '').toUpperCase();
+          if (
+            tag === 'INPUT' ||
+            tag === 'TEXTAREA' ||
+            tag === 'SELECT' ||
+            tag === 'BUTTON' ||
+            (target &&
+              target.closest &&
+              target.closest('input, textarea, select, [contenteditable="true"], button'))
+          ) {
+            return;
+          }
+          const card = target && target.closest ? target.closest('.ag-av-card[data-cascade-id]') : null;
+          if (card && card.getAttribute('data-renaming') !== 'true') {
             ev.preventDefault();
             navigateToConversation(card.getAttribute('data-cascade-id'), Number(card.getAttribute('data-mod-sec') || 0));
           }
@@ -2375,6 +3000,10 @@
             renderFallbackTimer = null;
           }
           renderScheduled = false;
+          dragState = null;
+          pendingRenderAfterDrag = false;
+          activeInlineRename = false;
+          pendingRenderAfterRename = false;
           clearRenameWatch();
           for (const rec of pendingPreviewReqs.values()) {
             if (rec && rec.timer) clearTimeout(rec.timer);

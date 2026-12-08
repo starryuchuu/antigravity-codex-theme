@@ -777,3 +777,443 @@ test('60-i18n-engine translates Antigravity 2.36.0 UI strings, native menu items
     h.cleanup();
   }
 });
+
+test('Antigravity 2.37.0: localizes connectors popover, remote automation chat card, shared session strings, and scopes short words safely', () => {
+  const staticAndDynamicCases = [
+    ['Sign In', '登录'],
+    ['Sign in', '登录'],
+    ['No connectors available in this project', '此项目中没有可用的连接器'],
+    ['Loading connectors…', '正在加载连接器…'],
+    ['Turned off by your admin', '已被管理员停用'],
+    ['Needs sign-in', '需要登录'],
+    ['Not responding', '无响应'],
+    ['Starting…', '正在启动…'],
+    ['Paste a code instead', '改为粘贴授权码'],
+    [' on for this conversation', ' 个已在此对话启用'],
+    ['3 tools · sign in for more', '3 个工具 · 登录以启用更多'],
+    ['1 tool · sign in for more', '1 个工具 · 登录以启用更多'],
+    ['No connectors match “github”', '没有匹配“github”的连接器'],
+    ['Create with Prompt', '用提示词创建'],
+    ['Set up remote automation in chat', '在对话中设置远程自动化'],
+    ['Set up or change a remote automation in chat', '在对话中设置或修改远程自动化'],
+    [
+      'Describe what should run and when — the agent will ask any follow-up questions and configure the schedule for you.',
+      '描述需要执行的任务与时间，智能体会补充询问细节并为您配置计划任务。'
+    ],
+    ['Set up in chat', '在对话中设置'],
+    ['Edit in chat', '在对话中编辑'],
+    ['Copy thread link', '复制话题链接'],
+    ['Copied thread link', '已复制话题链接'],
+    ['Thread link copied', '话题链接已复制'],
+    ['Quoted message', '引用的消息'],
+    ['Accept all', '全部接受'],
+    ['Accept All', '全部接受'],
+    ['Reject all', '全部拒绝'],
+    ['Reject All', '全部拒绝'],
+    ['Thinking for 12s…', '正在思考 12s…'],
+    ['Thinking for 4s', '正在思考 4s']
+  ];
+
+  const nodes = staticAndDynamicCases.map(([input]) => ({ nodeType: 3, nodeValue: input, parentElement: mkEl() }));
+
+  // Scoped 2.37.0 single words & split sign-in nodes must translate ONLY inside their target containers
+  const manageBtn = mkEl({
+    tagName: 'BUTTON',
+    attrs: { 'data-testid': 'composer-connectors-manage' },
+    closestMatchers: ['[data-testid="composer-connectors-manage"]']
+  });
+  const manageNode = { nodeType: 3, nodeValue: 'Manage', parentElement: manageBtn };
+
+  const mentionHdr = mkEl({
+    tagName: 'DIV',
+    attrs: { 'data-testid': 'chat-mention-section-header' },
+    closestMatchers: ['[data-testid="chat-mention-section-header"]']
+  });
+  const agentsNode = { nodeType: 3, nodeValue: 'Agents', parentElement: mentionHdr };
+  const peopleNode = { nodeType: 3, nodeValue: 'People', parentElement: mentionHdr };
+
+  const signInBox = mkEl({
+    tagName: 'DIV',
+    attrs: { 'data-testid': 'composer-connector-sign-in' },
+    closestMatchers: ['[data-testid="composer-connector-sign-in"]']
+  });
+  const signInPre = { nodeType: 3, nodeValue: 'Finish signing in to ', parentElement: signInBox };
+  const signInPost = { nodeType: 3, nodeValue: ' in your browser.', parentElement: signInBox };
+
+  // Unscoped generic nodes must NOT be translated to prevent false positives on repo/folder/branch labels
+  const plainManage = { nodeType: 3, nodeValue: 'Manage', parentElement: mkEl() };
+  const plainAgents = { nodeType: 3, nodeValue: 'Agents', parentElement: mkEl() };
+  const plainPeople = { nodeType: 3, nodeValue: 'People', parentElement: mkEl() };
+
+  const h = runI18nHarness({
+    nodes: [...nodes, manageNode, agentsNode, peopleNode, signInPre, signInPost, plainManage, plainAgents, plainPeople]
+  });
+  try {
+    for (let i = 0; i < staticAndDynamicCases.length; i++) {
+      assert.equal(
+        nodes[i].nodeValue,
+        staticAndDynamicCases[i][1],
+        `2.37.0 translation mismatch for ${staticAndDynamicCases[i][0]}`
+      );
+    }
+    assert.equal(manageNode.nodeValue, '管理');
+    assert.equal(agentsNode.nodeValue, '智能体');
+    assert.equal(peopleNode.nodeValue, '成员');
+    assert.equal(signInPre.nodeValue, '请在浏览器中完成 ');
+    assert.equal(signInPost.nodeValue, ' 的登录。');
+    assert.equal(plainManage.nodeValue, 'Manage', 'Unscoped Manage must stay untranslated');
+    assert.equal(plainAgents.nodeValue, 'Agents', 'Unscoped Agents must stay untranslated');
+    assert.equal(plainPeople.nodeValue, 'People', 'Unscoped People must stay untranslated');
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('Antigravity 2.38.0: localizes context indicator, model selector effort header/API key, banked resets, trust, computer use & live browser while preserving effort tiers', () => {
+  const staticAndDynamicCases = [
+    ['Context Window', '上下文窗口'],
+    ['Instructions and tools', '指令与工具'],
+    ['Compacted since the last response; counts update after the next one.', '上次回复后已执行压缩；计数将在下一次回复后更新。'],
+    ['Context window 31% full', '上下文窗口已占用 31%'],
+    [
+      'Context window about 82% full, compacted since the last response',
+      '上下文窗口约已占用 82%，上次回复后已压缩'
+    ],
+    ['31% of the context window used', '上下文窗口已占用 31%'],
+    ['Thinking effort', '思考强度'],
+    [
+      'Controls how much time and quota the model spends reasoning before responding. Higher effort improves accuracy on hard problems, at the cost of slower responses and higher quota use.',
+      '控制模型在回复前用于推理的时间与额度。更高的强度可提升难题准确度，但响应更慢且消耗更多额度。'
+    ],
+    ['Using your Gemini API key', '正在使用您的 Gemini API 密钥'],
+    ['Manage API Key', '管理 API 密钥'],
+    ['Upgrade for highest rate limits', '升级以获得最高速率限额'],
+    ['For most deep reasoning and complex problems', '适用于大多数深度推理与复杂任务'],
+    ['For your hardest, long-horizon tasks', '适用于最具挑战性的长周期任务'],
+    ['For speed and efficiency in execution tasks', '兼顾执行速度与效率的任务'],
+    [
+      'Neon that may offload routine steps to Hydrogen. Same Neon-level quality, fewer tokens used.',
+      '可将常规步骤分流至 Hydrogen 执行的 Neon 编排模型。保持 Neon 同等质量，消耗更少 Token。'
+    ],
+    ['Cloud Agents Data', '云端智能体数据'],
+    ['Cloud', '云端'],
+    ['Controls permissions for cloud conversations.', '控制智能体在云端对话中的操作权限。'],
+    ['Your Cloud setting', '当前为您的云端默认设置'],
+    ['Clone from Cloud', '从云端克隆'],
+    ['Open in Cloud', '在云端打开'],
+    ['Search Cloud…', '搜索云端…'],
+    ['The cloud workspace is not running', '云端工作区未运行'],
+    [
+      'No server is listening on port 3000 inside the cloud workspace. Start it, or ask the agent to, then retry.',
+      '云端工作区内的 3000 端口当前没有服务在监听。请先启动服务（或让智能体启动），然后重试。'
+    ],
+    ['Cloud Project (main)', '云端项目 (main)'],
+    ['Sign in to GitHub (Cloud)', '登录 GitHub（云端）'],
+    ['Uses your local files and tools. Schedules only.', '使用您的本地文件与工具，仅支持定时计划。'],
+    ['Runs even when your computer is off. Schedules and events.', '即使电脑关机也能运行，支持定时计划与事件触发。'],
+    ['Delete all Cloud Agents data', '删除所有云端智能体数据'],
+    ['Delete All Cloud Agents Data?', '删除所有云端智能体数据？'],
+    [
+      'Permanently delete your cloud conversations, projects, scheduled tasks, connected plugins and settings. Data in the desktop app and your Google account are not affected.',
+      '永久删除您的云端对话、项目、定时自动化任务、已连接插件及设置。桌面客户端及 Google 账号中的数据不受影响。'
+    ],
+    [
+      'Configure global network secrets and environment variables for your cloud environments.',
+      '配置云端运行环境的全局网络密钥与环境变量。'
+    ],
+    ['Network secrets', '网络密钥'],
+    ['+ Add secret', '+ 添加密钥'],
+    ['No global network secrets saved yet.', '尚未保存全局网络密钥。'],
+    ['Environment variables', '环境变量'],
+    ['+ Add variable', '+ 添加变量'],
+    ['No global environment variables saved yet.', '尚未保存全局环境变量。'],
+    ['Add Network Secret', '添加网络密钥'],
+    ['Add Environment Variable', '添加环境变量'],
+    ['Replace secret: GITHUB_TOKEN', '替换密钥：GITHUB_TOKEN'],
+    ['Add environment variable: NODE_ENV', '添加环境变量：NODE_ENV'],
+    ['Allowed hosts', '允许的主机'],
+    ['Auth format', '认证格式'],
+    ['Banked Resets', '储存重置次数'],
+    ['Covered by Banked Resets', '支持使用储存重置'],
+    ['Use reset', '使用重置'],
+    ['Use 1 banked reset?', '使用 1 次储存重置？'],
+    ['Reset Gemini usage', '重置 Gemini 额度'],
+    ['2 banked resets available', '2 次可用'],
+    ['Use banked reset (2 left)', '使用储存重置（剩余 2 次）'],
+    [' · Expires Mar 12 (5d left)', ' · 过期时间：Mar 12（剩余 5 天）'],
+    ['API Keys', 'API 密钥'],
+    ['Gemini API Key', 'Gemini API 密钥'],
+    ['Changes take effect after restarting Antigravity.', '重启 Antigravity 后生效。'],
+    ['Saved Gemini API key ending in ABCD', '已保存尾号为 ABCD 的 Gemini API 密钥'],
+    ['Hide name and email', '隐藏姓名和邮箱'],
+    ['Seasonal touches', '节日装饰效果'],
+    ['Hide snow', '隐藏雪花'],
+    ['Import from Chrome', '从 Chrome 导入'],
+    ['Import cookies from Chrome (', '从 Chrome 导入 Cookie ('],
+    ['Could not import cookies for github.com.', '无法导入 github.com 的 Cookie。'],
+    ['This project is in Restricted Mode', '此项目处于受限模式'],
+    ['Trust folders in antigravity-codex-theme?', '信任 antigravity-codex-theme 中的文件夹？'],
+    ['Trusted through /Users/dev', '通过 /Users/dev 继承信任'],
+    ['Stay restricted', '保持受限'],
+    ['Computer use: app permissions', '桌面操控：应用权限'],
+    ['Always allow Safari (still asks before deleting or sending)', '始终允许 Safari（删除或发送前仍会询问）'],
+    ['Manage Safari app settings.', '管理 Safari 的应用设置。'],
+    ['Confirm before the agent continues', '继续前请确认'],
+    ['Take over myself', '由我接管'],
+    ['Deny & Stop', '拒绝并停止'],
+    ['Live browser', '实时浏览器'],
+    ['You’re in control', '当前由您控制'],
+    ['Take control', '接管控制'],
+    ['Upload all local (4)', '上传全部本地技能 (4)'],
+    ['Show 200 more (540 remaining)', '再显示 200 项（剩余 540 项）'],
+    ['Show 12 more', '再显示 12 项'],
+    ['Enter your domain to continue to OAuth sign-in.', '请输入您的 domain 以继续 OAuth 登录。'],
+    ['Queued for delivery to the agent', '已排队等待发送给智能体'],
+    ['Delivered to agent', '已送达智能体'],
+    ['Finalizing transcription…', '正在整理转写文本…'],
+    ['Rate call', '评价本次通话'],
+    ['Thanks for the feedback', '感谢您的反馈'],
+    ['Fork in Current Folder', '在当前文件夹中分叉'],
+    ['Fork in New Git Worktree', '在新建 Git Worktree 中分叉'],
+    ['Creates a git worktree of this repository, with a working copy of its own.', '为此仓库创建一个 Git Worktree，并提供独立的工作副本。'],
+    ['Creating git worktree for the forked conversation...', '正在为分叉对话创建 Git Worktree...'],
+    ['Creating Fork...', '正在创建分叉...'],
+    ['Continue in Current Workspace', '在当前工作区中继续'],
+    ['Continue in Shared Workspace', '在共享工作区中继续'],
+    ['Continue in New Workspace', '在新工作区中继续'],
+    ['Cannot continue a subagent\'s side question as a new conversation', '无法将子智能体的旁路提问继续为新对话'],
+    ['Subtitle', '副标题'],
+    [
+      'Automatically pin conversations when you send a message. Unpin as needed to keep your Pinned list focused.',
+      '发送消息时自动置顶对话。可按需取消置顶，保持置顶列表精简聚焦。'
+    ],
+    [
+      'Keep running conversations in a separate Working section instead of in the Inbox.',
+      '将运行中的对话单独归入「正在工作」分组，而不放在收件箱中。'
+    ],
+    [
+      'Move idle Inbox conversations to Resolved automatically after the selected time.',
+      '在选定时间后自动将空闲的收件箱对话移至「已解决」。'
+    ],
+    ['Working Section', '「正在工作」分组'],
+    ['Locked while grouped by Status', '按状态分组时已锁定'],
+    ['Workspace + Worktree', '工作区 + Worktree'],
+    ['Project + Worktree', '项目 + Worktree'],
+    // Model effort tiers & badges must remain untouched English
+    ['Low', 'Low'],
+    ['Medium', 'Medium'],
+    ['High', 'High'],
+    ['Extra High', 'Extra High'],
+    ['Max', 'Max'],
+    ['New', 'New']
+  ];
+
+  const nodes = staticAndDynamicCases.map(([input]) => ({ nodeType: 3, nodeValue: input, parentElement: mkEl() }));
+
+  // Container-scoped 2.38.0 short words & split JSX nodes
+  const ctxPanel = mkEl({ tagName: 'DIV', closestMatchers: ['[data-testid="context-usage-panel"]'] });
+  const ctxPctUsed = { nodeType: 3, nodeValue: '% used', parentElement: ctxPanel };
+  const ctxOf = { nodeType: 3, nodeValue: ' of', parentElement: ctxPanel };
+  const ctxFree = { nodeType: 3, nodeValue: 'Free', parentElement: ctxPanel };
+
+  const bankedCount = mkEl({ tagName: 'SPAN', closestMatchers: ['[data-testid="banked-resets-count"]'] });
+  const bankedAvail = { nodeType: 3, nodeValue: ' available', parentElement: bankedCount };
+
+  const bankedSec = mkEl({ tagName: 'DIV', closestMatchers: ['[data-testid="banked-resets-section"]'] });
+  const bankedLeft = { nodeType: 3, nodeValue: '3 left', parentElement: bankedSec };
+
+  const apiSec = mkEl({ tagName: 'DIV', closestMatchers: ['[data-testid="api-keys-section"]'] });
+  const apiAdd = { nodeType: 3, nodeValue: 'Add ', parentElement: apiSec };
+  const apiSuffix = { nodeType: 3, nodeValue: ' to use Gemini models at API pricing for chats on this computer.', parentElement: apiSec };
+
+  const trustCtrl = mkEl({ tagName: 'DIV', closestMatchers: ['[data-testid="folder-trust-control"]'] });
+  const trustBtn = { nodeType: 3, nodeValue: 'Trust', parentElement: trustCtrl };
+  const untrustBtn = { nodeType: 3, nodeValue: 'Untrust', parentElement: trustCtrl };
+  const trustedBadge = { nodeType: 3, nodeValue: 'Trusted', parentElement: trustCtrl };
+
+  const compCard = mkEl({ tagName: 'DIV', closestMatchers: ['[data-testid="computer-confirmation-card"]'] });
+  const compApprove = { nodeType: 3, nodeValue: 'Approve', parentElement: compCard };
+  const compAction = { nodeType: 3, nodeValue: 'Action', parentElement: compCard };
+  const compApp = { nodeType: 3, nodeValue: 'App', parentElement: compCard };
+  const compVerifiedBy = { nodeType: 3, nodeValue: 'Verified by Antigravity', parentElement: compCard };
+
+  const liveStatus = mkEl({ tagName: 'DIV', closestMatchers: ['[data-testid="live-browser-status"]'] });
+  const liveWord = { nodeType: 3, nodeValue: 'Live', parentElement: liveStatus };
+  const idleWord = { nodeType: 3, nodeValue: 'Idle', parentElement: liveStatus };
+
+  const replaceModal = mkEl({ tagName: 'DIV', closestMatchers: ['[data-testid="replace-skill-modal"]'] });
+  const replaceBtn = { nodeType: 3, nodeValue: 'Replace', parentElement: replaceModal };
+
+  const deliveryChip = mkEl({ tagName: 'DIV', closestMatchers: ['[data-testid="session-delivery-chip"]'] });
+  const queuedWord = { nodeType: 3, nodeValue: 'Queued', parentElement: deliveryChip };
+
+  const voiceFb = mkEl({ tagName: 'DIV', closestMatchers: ['[data-testid="voice-call-feedback"]'] });
+  const accurateWord = { nodeType: 3, nodeValue: 'Accurate', parentElement: voiceFb };
+  const skipWord = { nodeType: 3, nodeValue: 'Skip', parentElement: voiceFb };
+
+  const ctxIndBtn = mkEl({
+    tagName: 'BUTTON',
+    attrs: { 'aria-label': 'Context window 31% full' }
+  });
+  const settingsSearchInput = mkEl({
+    tagName: 'INPUT',
+    attrs: { placeholder: 'Search settings', 'aria-label': 'Search settings' }
+  });
+  const cloudLocBtn = mkEl({
+    tagName: 'BUTTON',
+    attrs: { 'aria-label': 'Where the agent runs, current: Cloud' }
+  });
+  const cloudProjHdr = mkEl({
+    tagName: 'DIV',
+    closestMatchers: ['[data-testid="project-header"]:not([data-project-icon="archived"])']
+  });
+  const cloudProjectName = { nodeType: 3, nodeValue: 'Cloud', parentElement: cloudProjHdr };
+  const groupByRepoEl = mkEl({ tagName: 'SPAN', closestMatchers: ['[data-testid="customize-group-by-option-repo"]'] });
+  const groupByRepo = { nodeType: 3, nodeValue: 'Repo', parentElement: groupByRepoEl };
+  const unscopedRepo = { nodeType: 3, nodeValue: 'Repo', parentElement: mkEl() };
+  const credModal = mkEl({ tagName: 'DIV', closestMatchers: ['[data-testid="credential-modal"]'] });
+  const credKey = { nodeType: 3, nodeValue: 'Key', parentElement: credModal };
+  const credVal = { nodeType: 3, nodeValue: 'Value', parentElement: credModal };
+  const credScope = { nodeType: 3, nodeValue: 'Scope', parentElement: credModal };
+  const pluginPill = mkEl({ tagName: 'SPAN', closestMatchers: ['[data-testid="credential-plugin-pill"]'] });
+  const pluginPillTxt = { nodeType: 3, nodeValue: 'Plugin: github', parentElement: pluginPill };
+
+  // Unscoped bare single words must stay untranslated outside their containers
+  const unscopedBare = ['Free', 'Trust', 'Untrust', 'Trusted', 'Approve', 'Action', 'App', 'Replace', 'Queued', 'Accurate', 'Skip', 'Add', 'Key', 'Value', 'Scope'].map(
+    (w) => ({ nodeType: 3, nodeValue: w, parentElement: mkEl() })
+  );
+
+  const h = runI18nHarness({
+    nodes: [
+      ...nodes,
+      ctxPctUsed,
+      ctxOf,
+      ctxFree,
+      bankedAvail,
+      bankedLeft,
+      apiAdd,
+      apiSuffix,
+      trustBtn,
+      untrustBtn,
+      trustedBadge,
+      compApprove,
+      compAction,
+      compApp,
+      compVerifiedBy,
+      liveWord,
+      idleWord,
+      replaceBtn,
+      queuedWord,
+      accurateWord,
+      skipWord,
+      credKey,
+      credVal,
+      credScope,
+      pluginPillTxt,
+      cloudProjectName,
+      groupByRepo,
+      unscopedRepo,
+      ...unscopedBare
+    ],
+    attrEls: [ctxIndBtn, settingsSearchInput, cloudLocBtn]
+  });
+  try {
+    for (let i = 0; i < staticAndDynamicCases.length; i++) {
+      assert.equal(
+        nodes[i].nodeValue,
+        staticAndDynamicCases[i][1],
+        `2.38.0 translation mismatch for ${staticAndDynamicCases[i][0]}`
+      );
+    }
+    assert.equal(ctxIndBtn.getAttribute('aria-label'), '上下文窗口已占用 31%');
+    assert.equal(settingsSearchInput.getAttribute('placeholder'), '搜索设置');
+    assert.equal(settingsSearchInput.getAttribute('aria-label'), '搜索设置');
+    assert.equal(cloudLocBtn.getAttribute('aria-label'), '智能体运行位置，当前：云端');
+    assert.equal(cloudProjectName.nodeValue, 'Cloud', 'Project named Cloud must stay untranslated');
+    assert.equal(groupByRepo.nodeValue, '仓库');
+    assert.equal(unscopedRepo.nodeValue, 'Repo', 'Unscoped Repo must stay untranslated');
+    assert.equal(credKey.nodeValue, '键名');
+    assert.equal(credVal.nodeValue, '值');
+    assert.equal(credScope.nodeValue, '作用域');
+    assert.equal(pluginPillTxt.nodeValue, '插件：github');
+    assert.equal(ctxPctUsed.nodeValue, '% 已用');
+    assert.equal(ctxOf.nodeValue, ' /');
+    assert.equal(ctxFree.nodeValue, '可用');
+    assert.equal(bankedAvail.nodeValue, ' 次可用');
+    assert.equal(bankedLeft.nodeValue, '剩余 3 次');
+    assert.equal(apiAdd.nodeValue, '添加');
+    assert.equal(apiSuffix.nodeValue, ' 即可在本机对话中按 API 定价使用 Gemini 模型。');
+    assert.equal(trustBtn.nodeValue, '信任');
+    assert.equal(untrustBtn.nodeValue, '取消信任');
+    assert.equal(trustedBadge.nodeValue, '已信任');
+    assert.equal(compApprove.nodeValue, '批准');
+    assert.equal(compAction.nodeValue, '操作');
+    assert.equal(compApp.nodeValue, '应用');
+    assert.equal(compVerifiedBy.nodeValue, '已由 Antigravity 核验');
+    assert.equal(liveWord.nodeValue, '实时');
+    assert.equal(idleWord.nodeValue, '空闲');
+    assert.equal(replaceBtn.nodeValue, '替换');
+    assert.equal(queuedWord.nodeValue, '排队中');
+    assert.equal(accurateWord.nodeValue, '内容准确');
+    assert.equal(skipWord.nodeValue, '跳过');
+    for (const n of unscopedBare) {
+      assert.equal(n.nodeValue, n.nodeValue.match(/^[A-Za-z]+$/)?.[0], `Unscoped ${n.nodeValue} must stay untranslated`);
+    }
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('60-i18n-engine excludes code/diff containers (.code-line, .code-block, .cm-editor, etc.) from translation', () => {
+  const codeContainers = [
+    '.code-line',
+    '.line-content',
+    '.code-block',
+    '[class*="language-"]',
+    '.cm-editor',
+    '.cm-content',
+    '.cm-line',
+    '[data-testid="code-gutter-diff"]'
+  ];
+  const uiNoneNode = {
+    nodeType: 3,
+    nodeValue: 'None',
+    parentElement: mkEl()
+  };
+
+  const h = runI18nHarness({ nodes: [uiNoneNode] });
+  try {
+    assert.equal(uiNoneNode.nodeValue, '无', 'Normal UI "None" outside code/diff containers should still translate to "无"');
+
+    const codeNodes = codeContainers.map((sel) => ({
+      nodeType: 3,
+      nodeValue: 'None',
+      isConnected: true,
+      parentElement: mkEl({ closestMatchers: [sel] })
+    }));
+    const obs = h.observerInstances[0];
+    obs.trigger(codeNodes.map((n) => ({ type: 'characterData', target: n })));
+    assert.equal(h.pendingRafs.size, 0, 'characterData inside excluded code/diff containers must not schedule translation');
+
+    // Also verify childList addition of a code/diff container element is rejected by scanAndTranslate
+    const containerEls = codeContainers.map((sel) =>
+      mkEl({
+        closestMatchers: [sel, (s) => s.includes(sel)]
+      })
+    );
+    obs.trigger(containerEls.map((el) => ({ type: 'childList', target: h.bodyEl, addedNodes: [el] })));
+    for (const entry of Array.from(h.pendingRafs.values())) {
+      entry.fn();
+    }
+
+    for (let i = 0; i < codeContainers.length; i++) {
+      assert.equal(
+        codeNodes[i].nodeValue,
+        'None',
+        `Code/diff container ${codeContainers[i]} must keep "None" untranslated`
+      );
+    }
+  } finally {
+    h.cleanup();
+  }
+});
